@@ -65,6 +65,49 @@ jobs:
         with:
           output: ${{ runner.temp }}/documentation-links.md
           args: --offline --include-fragments=anchor-only README.md CONTRIBUTING.md docs/*.md crates/mcap-tools/README.md typescript/README.md
+  rust-checks:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          python-version: '3.11'
+          enable-cache: false
+      - run: rustup component add clippy rustfmt
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          env-vars: CARGO CC CFLAGS CXX CMAKE RUST PYO3
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --all --check
+      - name: Check Rust dependencies
+        shell: bash
+        run: |
+          tools_directory="$(mktemp -d)"
+          install_cargo_tool() {
+            local release_url="$1" archive_name="$2" expected_sha256="$3" executable_name="$4"
+            curl --fail --silent --show-error --location --retry 3 \
+              "$release_url/$archive_name.tar.gz" --output "$tools_directory/$archive_name.tar.gz"
+            printf '%s  %s\n' "$expected_sha256" "$tools_directory/$archive_name.tar.gz" | sha256sum --check
+            tar -xzf "$tools_directory/$archive_name.tar.gz" -C "$tools_directory" --strip-components=1 \
+              "$archive_name/$executable_name"
+          }
+          install_cargo_tool https://github.com/bnjbvr/cargo-machete/releases/download/v0.9.2 \
+            cargo-machete-v0.9.2-x86_64-unknown-linux-musl \
+            48200087f54c55aabcd4db4af1e25742b49846c02a1b1bfa134711945b35b2e9 cargo-machete
+          install_cargo_tool https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2 \
+            cargo-deny-0.20.2-x86_64-unknown-linux-musl \
+            9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f cargo-deny
+          export PATH="$tools_directory:$PATH"
+          cargo machete --with-metadata --skip-target-dir
+          cargo deny --manifest-path crates/mcap-tools/Cargo.toml --config crates/mcap-tools/deny.toml --all-features --exclude-dev --locked check bans
+      - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
   native:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -91,27 +134,18 @@ jobs:
           key: ${{ matrix.os }}-python-${{ matrix.python }}
           env-vars: CARGO CC CFLAGS CXX CMAKE RUST PYO3
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Rust checks
+      - name: Rust tests
         if: matrix.python == '3.11'
-        shell: bash
+        run: cargo test --locked
+      - run: uv sync --locked
+      - name: Python static checks
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.11'
         run: |
-          rustup component add clippy rustfmt
-          cargo fmt --all --check
-          cargo install cargo-machete --version 0.9.2 --locked
-          cargo machete --with-metadata --skip-target-dir
-          cargo install cargo-deny --version 0.20.2 --locked
-          cargo deny --manifest-path crates/mcap-tools/Cargo.toml --config crates/mcap-tools/deny.toml --all-features --exclude-dev --locked check bans
-          cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
-          cargo test --locked
-      - name: Python checks
-        shell: bash
-        run: |
-          uv sync --locked
-          uv run ruff check
-          uv run ruff format --check
-          uv run ty check
-          uv run lint-imports
-          uv run pytest -q
+          uv run --no-sync ruff check
+          uv run --no-sync ruff format --check
+          uv run --no-sync ty check
+          uv run --no-sync lint-imports
+      - run: uv run --no-sync pytest -q
       - name: Build and smoke-test distributable wheel
         shell: bash
         run: |

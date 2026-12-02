@@ -52,7 +52,9 @@ machine-local so portable wheel builds do not require a particular linker.
 
 Documentation-only changes run local link checks. Native changes retain the
 Linux/macOS/Windows matrix on Python 3.11 and 3.14, including Python tests and
-wheel smoke tests. Manual workflow runs always exercise the full matrix.
+wheel smoke tests. Rust formatting, Clippy, dependency checks, and Python
+static checks run once on Linux. Rust tests run on each OS.
+Manual workflow runs always exercise the full matrix.
 Superseded pull-request runs are cancelled; main runs finish independently so a
 later documentation-only push cannot cancel outstanding code checks. Release
 workflows are unaffected.
