@@ -115,7 +115,6 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        python: ['3.11', '3.14']
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -124,35 +123,54 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
-          python-version: ${{ matrix.python }}
+          python-version: '3.11'
           enable-cache: true
-          cache-suffix: python-${{ matrix.python }}
+          cache-suffix: python-3.11-3.14
           save-cache: ${{ github.ref == 'refs/heads/main' }}
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ matrix.os }}-python-${{ matrix.python }}
+          key: ${{ matrix.os }}-python-3.11
           env-vars: CARGO CC CFLAGS CXX CMAKE RUST PYO3
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Rust tests
-        if: matrix.python == '3.11'
-        run: cargo test --locked
-      - run: uv sync --locked
+      - run: cargo test --locked
+      - name: Build the ABI3 wheel
+        id: wheel
+        shell: bash
+        run: |
+          uv sync --locked --python 3.11 --no-install-project
+          uv run --no-sync maturin build --release --locked --interpreter python --out dist
+      - name: Test the wheel on Python 3.11
+        shell: bash
+        run: |
+          uv pip install --python .venv --no-deps dist/*.whl
+          uv run --no-sync python -m pytest -q
+      - name: Test the wheel on Python 3.14
+        if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/mcap-python-3.14
+        shell: bash
+        run: |
+          uv sync --locked --python 3.14 --no-install-project
+          uv pip install --python "$UV_PROJECT_ENVIRONMENT" --no-deps dist/*.whl
+          uv run --no-sync --python 3.14 python -m pytest -q
+      - name: Smoke-test the wheel without video extras
+        if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
+        shell: bash
+        run: |
+          for python_version in 3.11 3.14; do
+            smoke_environment="$RUNNER_TEMP/mcap-smoke-$python_version"
+            uv venv --python "$python_version" "$smoke_environment"
+            uv pip install --python "$smoke_environment" --only-binary :all: dist/*.whl
+            uv run --no-project --python "$smoke_environment" python -c 'from importlib.util import find_spec; assert find_spec("av") is None and find_spec("numpy") is None; from io import BytesIO; from hebbian_mcap import GroupedMcapWriter; stream = BytesIO(); writer = GroupedMcapWriter(stream); writer.finish(); assert stream.getvalue().endswith(b"MCAP0\r\n")'
+          done
       - name: Python static checks
-        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.11'
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' && steps.wheel.outcome == 'success' }}
         run: |
           uv run --no-sync ruff check
           uv run --no-sync ruff format --check
           uv run --no-sync ty check
           uv run --no-sync lint-imports
-      - run: uv run --no-sync pytest -q
-      - name: Build and smoke-test distributable wheel
-        shell: bash
-        run: |
-          uv run maturin build --release --locked --out dist
-          uv venv wheel-test
-          uv pip install --python wheel-test dist/*.whl
-          uv run --python wheel-test --no-project python -c 'from importlib.util import find_spec; assert find_spec("av") is None and find_spec("numpy") is None; from io import BytesIO; from hebbian_mcap import GroupedMcapWriter; stream = BytesIO(); writer = GroupedMcapWriter(stream); writer.finish(); assert stream.getvalue().endswith(b"MCAP0\r\n")'
 
   browser:
     needs: changes
