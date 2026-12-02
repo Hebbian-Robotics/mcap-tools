@@ -50,20 +50,21 @@ machine-local so portable wheel builds do not require a particular linker.
 
 ## CI scope and caching
 
-Documentation-only changes run local link checks. Native changes retain the
-Linux/macOS/Windows matrix on Python 3.11 and 3.14, including Python tests and
-wheel smoke tests. Rust formatting, Clippy, dependency checks, and Python
-static checks run once on Linux. Rust tests run on each OS.
+Documentation-only changes run local link checks. For native changes, CI builds
+one ABI3 wheel on each of Linux, macOS, and Windows using Python 3.11. Each job
+installs its wheel into separate Python 3.11 and 3.14 environments for the full
+Python suite and smoke-tests the base install on both versions. Rust formatting,
+Clippy, dependency checks, and Python static checks run once on Linux. Rust
+tests run on each OS.
 Manual workflow runs always exercise the full matrix.
 Superseded pull-request runs are cancelled; main runs finish independently so a
 later documentation-only push cannot cancel outstanding code checks. Release
 workflows are unaffected.
 
-Rust dependency artifacts are cached by platform, Python version, toolchain and
-compiler environment. uv also caches downloads and builds; its local-project
-fingerprints still invalidate changed Rust/Python sources. Only main-branch jobs
-save these caches. A cold run still builds dependencies; cache hits never skip
-checks or wheel validation.
+Rust dependency artifacts are cached by platform, build interpreter, toolchain,
+and compiler environment. Each native job shares a uv dependency cache across
+its two Python test environments. Only main-branch jobs save these caches.
+Each native job builds and tests its wheel even when both caches hit.
 
 ## Write documentation
 
