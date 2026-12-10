@@ -56,7 +56,10 @@ installs its wheel into separate Python 3.11 and 3.14 environments for the full
 Python suite and smoke-tests the base install on both versions. Rust formatting,
 Clippy, dependency checks, and Python static checks run once on Linux. Rust
 tests run on each OS.
-Manual workflow runs always exercise the full matrix.
+Push and pull-request validation builds the wheel with Cargo's dev profile
+to avoid release optimization and reuse Rust test dependencies where compiler
+flags match. Manual workflow runs always exercise the full matrix with
+release-profile wheels.
 Superseded pull-request runs are cancelled; main runs finish independently so a
 later documentation-only push cannot cancel outstanding code checks. Release
 workflows are unaffected.
