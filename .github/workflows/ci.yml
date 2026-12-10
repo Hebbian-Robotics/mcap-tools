@@ -136,10 +136,12 @@ jobs:
       - run: cargo test --locked
       - name: Build the ABI3 wheel
         id: wheel
+        env:
+          WHEEL_PROFILE: ${{ github.event_name == 'workflow_dispatch' && 'release' || 'dev' }}
         shell: bash
         run: |
           uv sync --locked --python 3.11 --no-install-project
-          uv run --no-sync maturin build --release --locked --interpreter python --out dist
+          uv run --no-sync maturin build --profile "$WHEEL_PROFILE" --locked --interpreter python --out dist
       - name: Test the wheel on Python 3.11
         shell: bash
         run: |
