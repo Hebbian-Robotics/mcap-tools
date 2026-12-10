@@ -1,9 +1,8 @@
 """H.264 Annex B inspection and lossless access-unit delimiter repair."""
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import StrEnum
-from itertools import islice
 from typing import NamedTuple
 
 _ANNEX_B_START_CODE = b"\x00\x00\x01"
@@ -18,15 +17,9 @@ _VCL_NAL_TYPES = frozenset({1, 2, 3, 4, 5})
 # Types whose RBSP starts with a slice header. Data partitions B/C (3/4) are
 # VCL data but carry no ``first_mb_in_slice`` of their own.
 _SLICE_HEADER_NAL_TYPES = frozenset({1, 2, 5})
-# How many bytes of a VCL NAL's payload to unescape when reading the slice
-# header. ``first_mb_in_slice`` and ``slice_type`` are the first two Exp-Golomb
-# values; 16 bytes is enough at any legal macroblock index. A NAL whose slice header needs more is
-# caught by the head-too-short fallback in the scan.
-_SLICE_HEADER_HEAD_BYTES = 16
-# Exp-Golomb values with more than 32 leading zero bits are rejected before
-# their suffix is read, so a hostile slice cannot make the decoder build an
-# integer as long as the NAL unit. Legal H.264 ue(v) values need at most 31
-# (the largest is 2**32 - 2), so the limit refuses only malformed headers.
+# Two Exp-Golomb fields of at most 65 bits each need at most 17 RBSP bytes.
+# Even with an emulation-prevention byte after every pair, 32 EBSP bytes suffice.
+_SLICE_HEADER_PREFIX_BYTES = 32
 _MAX_EXP_GOLOMB_LEADING_ZEROS = 32
 # Annex B AUD with primary_pic_type 7 (any I/P/B picture), followed by the
 # required RBSP stop bit. x264 writes the narrower ``09 10`` for the streams
@@ -78,17 +71,10 @@ def nal_header_offset(stream: bytes, nal_start_offset: int) -> int:
     raise ValueError(f"invalid Annex B start code at byte {nal_start_offset}")
 
 
-def _unescape_ebsp_head(ebsp: bytes | memoryview, max_bytes: int) -> bytes:
-    """Unescape at most ``max_bytes`` of input for a slice-header read."""
-    if max_bytes >= len(ebsp):
-        return _remove_emulation_prevention_bytes(ebsp)
-    return _remove_emulation_prevention_bytes(islice(ebsp, max(0, max_bytes)))
-
-
-def _remove_emulation_prevention_bytes(ebsp: Iterable[int]) -> bytes:
+def _slice_header_rbsp(payload: memoryview) -> bytes:
     rbsp = bytearray()
     consecutive_zeros = 0
-    for byte in ebsp:
+    for byte in payload[:_SLICE_HEADER_PREFIX_BYTES]:
         if consecutive_zeros >= 2 and byte == 0x03:
             consecutive_zeros = 0
             continue
@@ -98,19 +84,8 @@ def _remove_emulation_prevention_bytes(ebsp: Iterable[int]) -> bytes:
 
 
 class _ExpGolombFailure(StrEnum):
-    MISSING_STOP_BIT = "slice header has no complete first_mb_in_slice value"
-    TRUNCATED_SUFFIX = "slice header truncates its first_mb_in_slice value"
-    TOO_WIDE = (
-        "slice header has an Exp-Golomb value with more than "
-        f"{_MAX_EXP_GOLOMB_LEADING_ZEROS} leading zero bits"
-    )
-
-
-# Failures a 16-byte head can cause by ending before the value does. A value
-# that is too wide is too wide in every longer prefix as well.
-_INCOMPLETE_HEADER_FAILURES = frozenset(
-    {_ExpGolombFailure.MISSING_STOP_BIT, _ExpGolombFailure.TRUNCATED_SUFFIX}
-)
+    INCOMPLETE = "incomplete Exp-Golomb value"
+    TOO_WIDE = "Exp-Golomb value exceeds the slice-header limit"
 
 
 def _decode_unsigned_exp_golomb_at(
@@ -123,7 +98,7 @@ def _decode_unsigned_exp_golomb_at(
         if leading_zero_bits > _MAX_EXP_GOLOMB_LEADING_ZEROS:
             return _ExpGolombFailure.TOO_WIDE
         if bit_offset + leading_zero_bits >= bit_count:
-            return _ExpGolombFailure.MISSING_STOP_BIT
+            return _ExpGolombFailure.INCOMPLETE
         byte = rbsp[(bit_offset + leading_zero_bits) // 8]
         if (byte >> (7 - (bit_offset + leading_zero_bits) % 8)) & 1:
             break
@@ -131,7 +106,7 @@ def _decode_unsigned_exp_golomb_at(
     suffix_start = bit_offset + leading_zero_bits + 1
     suffix_end = suffix_start + leading_zero_bits
     if suffix_end > bit_count:
-        return _ExpGolombFailure.TRUNCATED_SUFFIX
+        return _ExpGolombFailure.INCOMPLETE
     suffix = 0
     for bit_position in range(suffix_start, suffix_end):
         byte = rbsp[bit_position // 8]
@@ -141,30 +116,24 @@ def _decode_unsigned_exp_golomb_at(
 
 class _SliceHeader(NamedTuple):
     first_mb_in_slice: int
-    # Counting pictures only needs the first field, even when slice_type fails.
-    slice_type: int | _ExpGolombFailure
+    is_b_slice: bool
 
 
-def _parse_slice_header(rbsp: bytes) -> _SliceHeader | _ExpGolombFailure:
+def _parse_slice_header(rbsp: bytes) -> _SliceHeader:
     first_field = _decode_unsigned_exp_golomb_at(rbsp, 0)
     if isinstance(first_field, _ExpGolombFailure):
-        return first_field
+        raise ValueError(f"invalid H.264 first_mb_in_slice: {first_field}")
     first_mb_in_slice, next_bit_offset = first_field
     slice_type_field = _decode_unsigned_exp_golomb_at(rbsp, next_bit_offset)
-    slice_type = (
-        slice_type_field if isinstance(slice_type_field, _ExpGolombFailure) else slice_type_field[0]
-    )
-    return _SliceHeader(first_mb_in_slice, slice_type)
+    if isinstance(slice_type_field, _ExpGolombFailure):
+        raise ValueError(f"invalid H.264 slice_type: {slice_type_field}")
+    slice_type, _ = slice_type_field
+    if not 0 <= slice_type <= 9:
+        raise ValueError(f"invalid H.264 slice_type: {slice_type}")
+    return _SliceHeader(first_mb_in_slice, slice_type % 5 == 1)
 
 
-def _slice_header_failure(header: _SliceHeader | _ExpGolombFailure) -> _ExpGolombFailure | None:
-    if isinstance(header, _ExpGolombFailure):
-        return header
-    return header.slice_type if isinstance(header.slice_type, _ExpGolombFailure) else None
-
-
-def _iter_slice_headers(stream: bytes) -> Iterator[_SliceHeader | _ExpGolombFailure]:
-    """Read both slice fields, using the full RBSP only when the head ends too early."""
+def _iter_slice_headers(stream: bytes) -> Iterator[_SliceHeader]:
     stream_view = memoryview(stream)
     nal_offsets_and_types = annex_b_nal_offsets_and_types(stream)
     for nal_index, (nal_start_offset, nal_type) in enumerate(nal_offsets_and_types):
@@ -177,29 +146,12 @@ def _iter_slice_headers(stream: bytes) -> Iterator[_SliceHeader | _ExpGolombFail
         )
         header_offset = nal_header_offset(stream, nal_start_offset)
         slice_payload = stream_view[header_offset + 1 : nal_end_offset]
-        header = _parse_slice_header(_unescape_ebsp_head(slice_payload, _SLICE_HEADER_HEAD_BYTES))
-        if (
-            len(slice_payload) > _SLICE_HEADER_HEAD_BYTES
-            and _slice_header_failure(header) in _INCOMPLETE_HEADER_FAILURES
-        ):
-            header = _parse_slice_header(_remove_emulation_prevention_bytes(slice_payload))
-        yield header
+        yield _parse_slice_header(_slice_header_rbsp(slice_payload))
 
 
 def count_h264_pictures(stream: bytes) -> int:
-    """Count coded pictures in one Annex B payload from its slice headers.
-
-    ``first_mb_in_slice == 0`` marks the first slice of a picture. Counting
-    that value distinguishes two pictures from a valid multi-slice picture
-    without relying on AUDs, which are precisely what repairable inputs lack.
-    """
-    picture_count = 0
-    for slice_header in _iter_slice_headers(stream):
-        if isinstance(slice_header, _ExpGolombFailure):
-            raise ValueError(slice_header.value)
-        if slice_header.first_mb_in_slice == 0:
-            picture_count += 1
-    return picture_count
+    """Count coded pictures in one Annex B payload from validated slice headers."""
+    return scan_picture_coding_types(stream).picture_count
 
 
 @dataclass(frozen=True)
@@ -223,75 +175,51 @@ class PictureCodingScan:
     trailing_b_pictures: int
 
 
-def scan_picture_coding_types(stream: bytes) -> PictureCodingScan:
-    """Classify the pictures in one Annex B payload as B or not B.
-
-    Detection reads slice headers, not AUD ``primary_pic_type`` values: the
-    AUD repair path (:func:`ensure_access_unit_delimiter`) deliberately writes
-    the permissive type-7 delimiter without knowing the real picture type, so
-    only slice headers tell the truth. Data partitions B/C (NAL types 3/4)
-    carry no slice header of their own and are skipped, as in
-    :func:`count_h264_pictures`. A slice header that cannot be parsed is
-    fail-closed as an error: an uncountable slice means the stream's B-frame
-    freedom cannot be proven.
-    """
-    scanner = PictureCodingScanner()
-    scanner.update(stream)
-    return scanner.result()
+@dataclass(frozen=True, slots=True)
+class _CurrentPicture:
+    preceding_b_run: int
+    is_b_picture: bool
 
 
-def _unclassifiable_slice_header(failure: _ExpGolombFailure) -> ValueError:
-    reason = (
-        failure.value
-        if failure is _ExpGolombFailure.TOO_WIDE
-        else "a slice header is incomplete or truncated"
-    )
-    return ValueError(f"{reason}; picture coding types cannot be classified")
+@dataclass(frozen=True, slots=True)
+class _PictureScanState:
+    scan: PictureCodingScan
+    current_picture: _CurrentPicture | None = None
 
-
-@dataclass
-class PictureCodingScanner:
-    """Accumulate the existing slice-header evidence across access units."""
-
-    picture_count: int = 0
-    b_picture_count: int = 0
-    reorder_depth: int = 0
-    trailing_b_pictures: int = 0
-    _picture_is_b: bool | None = None
-    _preceding_b_run: int = 0
-
-    def update(self, access_unit: bytes) -> None:
-        for slice_header in _iter_slice_headers(access_unit):
-            if isinstance(slice_header, _ExpGolombFailure):
-                raise _unclassifiable_slice_header(slice_header)
-            first_mb_in_slice, slice_type = slice_header
-            if isinstance(slice_type, _ExpGolombFailure):
-                raise _unclassifiable_slice_header(slice_type)
-            if not 0 <= slice_type <= 9:
-                raise ValueError(f"invalid slice_type {slice_type}")
-            if first_mb_in_slice == 0:
-                self.picture_count += 1
-                self._preceding_b_run = self.trailing_b_pictures
-                self.trailing_b_pictures = 0
-                self._picture_is_b = False
-            elif self._picture_is_b is None:
-                raise ValueError(
-                    "a slice header claims first_mb_in_slice > 0 before any picture starts; "
-                    "picture coding types cannot be classified"
-                )
-            if slice_type % 5 == 1 and not self._picture_is_b:
-                self._picture_is_b = True
-                self.b_picture_count += 1
-                self.trailing_b_pictures = self._preceding_b_run + 1
-                self.reorder_depth = max(self.reorder_depth, self.trailing_b_pictures)
-
-    def result(self) -> PictureCodingScan:
-        return PictureCodingScan(
-            picture_count=self.picture_count,
-            b_picture_count=self.b_picture_count,
-            reorder_depth=self.reorder_depth,
-            trailing_b_pictures=self.trailing_b_pictures,
+    def advance(self, header: _SliceHeader) -> "_PictureScanState":
+        scan = self.scan
+        if header.first_mb_in_slice == 0:
+            current_picture = _CurrentPicture(scan.trailing_b_pictures, header.is_b_slice)
+            picture_count = scan.picture_count + 1
+            added_b_picture = header.is_b_slice
+            trailing_b_pictures = scan.trailing_b_pictures + 1 if added_b_picture else 0
+        else:
+            current_picture = self.current_picture
+            if current_picture is None:
+                raise ValueError("H.264 continuation slice precedes the first picture")
+            if current_picture.is_b_picture or not header.is_b_slice:
+                return self
+            picture_count = scan.picture_count
+            added_b_picture = True
+            trailing_b_pictures = current_picture.preceding_b_run + 1
+            current_picture = _CurrentPicture(current_picture.preceding_b_run, True)
+        return _PictureScanState(
+            PictureCodingScan(
+                picture_count=picture_count,
+                b_picture_count=scan.b_picture_count + added_b_picture,
+                reorder_depth=max(scan.reorder_depth, trailing_b_pictures),
+                trailing_b_pictures=trailing_b_pictures,
+            ),
+            current_picture,
         )
+
+
+def scan_picture_coding_types(stream: bytes) -> PictureCodingScan:
+    """Classify pictures from slice headers and measure runs of B-pictures."""
+    state = _PictureScanState(PictureCodingScan(0, 0, 0, 0))
+    for header in _iter_slice_headers(stream):
+        state = state.advance(header)
+    return state.scan
 
 
 def ensure_access_unit_delimiter(access_unit: bytes) -> bytes:
@@ -305,18 +233,23 @@ def ensure_access_unit_delimiter(access_unit: bytes) -> bytes:
     or with several pictures is rejected instead of being made to look valid.
 
     """
-    nal_types = [nal_type for _, nal_type in annex_b_nal_offsets_and_types(access_unit)]
+    return inspect_and_delimit_access_unit(access_unit)[0]
+
+
+def inspect_and_delimit_access_unit(access_unit: bytes) -> tuple[bytes, PictureCodingScan]:
+    """Validate a single picture, report its coding, and prepend an AUD if needed."""
+    nal_types = {nal_type for _, nal_type in annex_b_nal_offsets_and_types(access_unit)}
     if not any(nal_type in _VCL_NAL_TYPES for nal_type in nal_types):
         raise ValueError("cannot insert an access-unit delimiter: no VCL NAL found")
-    picture_count = count_h264_pictures(access_unit)
-    if picture_count != 1:
+    scan = scan_picture_coding_types(access_unit)
+    if scan.picture_count != 1:
         raise ValueError(
             "cannot insert an access-unit delimiter: "
-            f"message contains {picture_count} pictures; exactly one is required"
+            f"message contains {scan.picture_count} pictures; exactly one is required"
         )
     if _NAL_TYPE_ACCESS_UNIT_DELIMITER in nal_types:
-        return access_unit
-    return _ACCESS_UNIT_DELIMITER_NAL + access_unit
+        return access_unit, scan
+    return _ACCESS_UNIT_DELIMITER_NAL + access_unit, scan
 
 
 def split_annex_b_stream(stream: bytes) -> list[AccessUnit]:

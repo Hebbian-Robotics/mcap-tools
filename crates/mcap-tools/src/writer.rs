@@ -56,115 +56,46 @@ impl PendingChunk {
 // Opcode, record length, channel ID, sequence, log time, and publish time.
 const MESSAGE_RECORD_OVERHEAD: usize = 1 + 8 + 2 + 4 + 8 + 8;
 
-enum WriterState<W: Write + Seek> {
-    Active(Box<Writer<W>>),
-    Finished,
-    Failed,
-}
-
-/// One MCAP stream with independent buffers for named channel groups.
-///
-/// Upstream owns all file-format serialization. The wrapper never mixes messages
-/// from different groups in a chunk. Dropping abandons buffered messages: explicitly
-/// call `finish` for a complete archive or `flush` for durable partial data.
-pub struct GroupedWriter<W: Write + Seek> {
+// Buffering decisions depend only on submitted records, configuration and the
+// timestamp supplied by the writer. The writer owns flushing to the archive.
+struct ChunkBuffers {
     default_chunk_target: NonZeroUsize,
     chunk_targets_by_group: BTreeMap<String, NonZeroUsize>,
     max_chunk_age: Option<Duration>,
     groups: Vec<PendingGroup>,
     group_by_name: BTreeMap<String, usize>,
     group_by_channel: BTreeMap<u16, usize>,
-    state: WriterState<W>,
 }
 
-fn invalid_input(message: impl Into<String>) -> McapError {
-    std::io::Error::new(std::io::ErrorKind::InvalidInput, message.into()).into()
-}
-
-impl<W: Write + Seek> GroupedWriter<W> {
-    pub fn new(output: W, options: WriterOptions) -> McapResult<Self> {
+impl ChunkBuffers {
+    fn new(
+        default_target: usize,
+        targets_by_group: BTreeMap<String, usize>,
+        max_chunk_age: Option<Duration>,
+    ) -> McapResult<Self> {
         let parse_chunk_target = |size| {
             NonZeroUsize::new(size).ok_or_else(|| invalid_input("chunk sizes must be positive"))
         };
-        let default_chunk_target = parse_chunk_target(options.chunk_size)?;
-        let chunk_targets_by_group = options
-            .chunk_size_by_group
+        let default_chunk_target = parse_chunk_target(default_target)?;
+        let chunk_targets_by_group = targets_by_group
             .into_iter()
             .map(|(group, size)| Ok((group, parse_chunk_target(size)?)))
             .collect::<McapResult<_>>()?;
-        let writer = mcap::WriteOptions::new()
-            .compression(options.compression)
-            .library(&options.library)
-            // Group buffers, rather than upstream, decide chunk boundaries.
-            .chunk_size(None)
-            .disable_seeking(true)
-            .create(output)?;
         Ok(Self {
             default_chunk_target,
             chunk_targets_by_group,
-            max_chunk_age: options.max_chunk_age,
+            max_chunk_age,
             groups: Vec::new(),
             group_by_name: BTreeMap::new(),
             group_by_channel: BTreeMap::new(),
-            state: WriterState::Active(Box::new(writer)),
         })
     }
 
-    fn active(&mut self) -> McapResult<&mut Writer<W>> {
-        match &mut self.state {
-            WriterState::Active(writer) => Ok(writer),
-            WriterState::Finished | WriterState::Failed => {
-                Err(McapError::AttemptedWriteAfterFailure)
-            }
-        }
+    fn next_channel_id(&self) -> McapResult<u16> {
+        u16::try_from(self.group_by_channel.len() + 1).map_err(|_| McapError::TooManyChannels)
     }
 
-    fn abandon_writer(&mut self) {
-        // Upstream's Drop auto-finishes. An aborted or failed archive must
-        // never get a valid footer from an implicit finish.
-        if let WriterState::Active(writer) = std::mem::replace(&mut self.state, WriterState::Failed)
-        {
-            let _ = writer.into_inner();
-        }
-        self.groups.clear();
-    }
-
-    fn write_to_archive<T>(
-        &mut self,
-        write: impl FnOnce(&mut Writer<W>) -> McapResult<T>,
-    ) -> McapResult<T> {
-        let result = write(self.active()?);
-        // These validation errors are returned before upstream writes bytes.
-        if let Err(error) = &result
-            && !matches!(
-                error,
-                McapError::UnknownSchema(..) | McapError::TooManySchemas
-            )
-        {
-            self.abandon_writer();
-        }
-        result
-    }
-
-    pub fn add_schema(&mut self, name: &str, encoding: &str, data: &[u8]) -> McapResult<u16> {
-        self.write_to_archive(|writer| writer.add_schema(name, encoding, data))
-    }
-
-    pub fn add_channel(
-        &mut self,
-        schema_id: u16,
-        topic: &str,
-        encoding: &str,
-        metadata: &BTreeMap<String, String>,
-        group: &str,
-    ) -> McapResult<u16> {
-        // Explicit IDs preserve distinct registrations even when their metadata
-        // matches; identical channels may intentionally belong to different groups.
-        let channel_id = u16::try_from(self.group_by_channel.len() + 1)
-            .map_err(|_| McapError::TooManyChannels)?;
-        self.write_to_archive(|writer| {
-            writer.add_channel_with_id(channel_id, schema_id, topic, encoding, metadata)
-        })?;
+    fn register_channel(&mut self, channel_id: u16, group: &str) {
         let group_index = if let Some(&index) = self.group_by_name.get(group) {
             index
         } else {
@@ -181,11 +112,14 @@ impl<W: Write + Seek> GroupedWriter<W> {
             index
         };
         self.group_by_channel.insert(channel_id, group_index);
-        Ok(channel_id)
     }
 
-    pub fn write_message(&mut self, header: MessageHeader, data: &[u8]) -> McapResult<()> {
-        self.active()?;
+    fn push(
+        &mut self,
+        header: MessageHeader,
+        data: &[u8],
+        now: Instant,
+    ) -> McapResult<impl Iterator<Item = PendingChunk> + '_> {
         let group_index =
             *self
                 .group_by_channel
@@ -194,7 +128,6 @@ impl<W: Write + Seek> GroupedWriter<W> {
                     header.sequence,
                     header.channel_id,
                 ))?;
-        let now = Instant::now();
         let pending = self.groups[group_index]
             .chunk
             .get_or_insert_with(|| PendingChunk {
@@ -207,55 +140,177 @@ impl<W: Write + Seek> GroupedWriter<W> {
             header,
             data: data.to_vec(),
         });
-        let candidate_groups = if self.max_chunk_age.is_some() {
-            0..self.groups.len()
+        let maximum_age = self.max_chunk_age;
+        let candidate_groups = if maximum_age.is_some() {
+            &mut self.groups[..]
         } else {
-            group_index..group_index + 1
+            std::slice::from_mut(&mut self.groups[group_index])
         };
-        for index in candidate_groups {
-            let group = &self.groups[index];
+        Ok(candidate_groups.iter_mut().filter_map(move |group| {
             if group
                 .chunk
                 .as_ref()
-                .is_some_and(|chunk| chunk.is_due(group.chunk_target, self.max_chunk_age, now))
+                .is_some_and(|chunk| chunk.is_due(group.chunk_target, maximum_age, now))
             {
-                self.flush_group(index)?;
+                group.chunk.take()
+            } else {
+                None
             }
-        }
-        Ok(())
+        }))
     }
 
-    fn flush_group(&mut self, index: usize) -> McapResult<()> {
-        let Some(chunk) = self.groups[index].chunk.take() else {
-            return Ok(());
-        };
-        self.write_to_archive(|writer| {
-            for message in chunk.messages {
-                writer.write_to_known_channel(&message.header, &message.data)?;
-            }
-            writer.flush()
+    fn take_chunks(&mut self) -> impl Iterator<Item = PendingChunk> + '_ {
+        self.groups
+            .iter_mut()
+            .filter_map(|group| group.chunk.take())
+    }
+}
+
+struct ActiveWriter<W: Write + Seek> {
+    archive: Writer<W>,
+    buffers: ChunkBuffers,
+}
+
+enum WriterState<W: Write + Seek> {
+    Active(Box<ActiveWriter<W>>),
+    Finished,
+    Failed,
+}
+
+/// One MCAP stream with independent buffers for named channel groups.
+///
+/// Upstream owns all file-format serialization. The wrapper never mixes messages
+/// from different groups in a chunk. Dropping abandons buffered messages: explicitly
+/// call `finish` for a complete archive or `flush` for durable partial data.
+pub struct GroupedWriter<W: Write + Seek> {
+    state: WriterState<W>,
+}
+
+fn invalid_input(message: impl Into<String>) -> McapError {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, message.into()).into()
+}
+
+impl<W: Write + Seek> GroupedWriter<W> {
+    pub fn new(output: W, options: WriterOptions) -> McapResult<Self> {
+        let buffers = ChunkBuffers::new(
+            options.chunk_size,
+            options.chunk_size_by_group,
+            options.max_chunk_age,
+        )?;
+        let writer = mcap::WriteOptions::new()
+            .compression(options.compression)
+            .library(&options.library)
+            // Group buffers, rather than upstream, decide chunk boundaries.
+            .chunk_size(None)
+            .disable_seeking(true)
+            .create(output)?;
+        Ok(Self {
+            state: WriterState::Active(Box::new(ActiveWriter {
+                archive: writer,
+                buffers,
+            })),
         })
+    }
+
+    fn active(&mut self) -> McapResult<&mut ActiveWriter<W>> {
+        match &mut self.state {
+            WriterState::Active(writer) => Ok(writer),
+            WriterState::Finished | WriterState::Failed => {
+                Err(McapError::AttemptedWriteAfterFailure)
+            }
+        }
+    }
+
+    fn abandon_writer(&mut self) {
+        // Upstream's Drop auto-finishes. An aborted or failed archive must
+        // never get a valid footer from an implicit finish.
+        if let WriterState::Active(writer) = std::mem::replace(&mut self.state, WriterState::Failed)
+        {
+            let _ = writer.archive.into_inner();
+        }
+    }
+
+    fn write_to_archive<T>(
+        &mut self,
+        write: impl FnOnce(&mut ActiveWriter<W>) -> McapResult<T>,
+    ) -> McapResult<T> {
+        let result = write(self.active()?);
+        // These validation errors are returned before upstream writes bytes.
+        if let Err(error) = &result
+            && !matches!(
+                error,
+                McapError::UnknownSchema(..)
+                    | McapError::UnknownChannel(..)
+                    | McapError::TooManySchemas
+                    | McapError::TooManyChannels
+            )
+        {
+            self.abandon_writer();
+        }
+        result
+    }
+
+    pub fn add_schema(&mut self, name: &str, encoding: &str, data: &[u8]) -> McapResult<u16> {
+        self.write_to_archive(|writer| writer.archive.add_schema(name, encoding, data))
+    }
+
+    pub fn add_channel(
+        &mut self,
+        schema_id: u16,
+        topic: &str,
+        encoding: &str,
+        metadata: &BTreeMap<String, String>,
+        group: &str,
+    ) -> McapResult<u16> {
+        // Explicit IDs preserve distinct registrations even when their metadata
+        // matches; identical channels may intentionally belong to different groups.
+        self.write_to_archive(|writer| {
+            let channel_id = writer.buffers.next_channel_id()?;
+            writer
+                .archive
+                .add_channel_with_id(channel_id, schema_id, topic, encoding, metadata)?;
+            writer.buffers.register_channel(channel_id, group);
+            Ok(channel_id)
+        })
+    }
+
+    pub fn write_message(&mut self, header: MessageHeader, data: &[u8]) -> McapResult<()> {
+        let now = Instant::now();
+        self.write_to_archive(|writer| {
+            for chunk in writer.buffers.push(header, data, now)? {
+                Self::write_chunk(&mut writer.archive, chunk)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn write_chunk(archive: &mut Writer<W>, chunk: PendingChunk) -> McapResult<()> {
+        for message in chunk.messages {
+            archive.write_to_known_channel(&message.header, &message.data)?;
+        }
+        archive.flush()
     }
 
     pub fn write_metadata(&mut self, metadata: &mcap::records::Metadata) -> McapResult<()> {
         // Keep records after all messages submitted before them, and let pending
         // messages share the definitions chunk rather than emitting a metadata-only flush.
         self.flush()?;
-        self.write_to_archive(|writer| writer.write_metadata(metadata))
+        self.write_to_archive(|writer| writer.archive.write_metadata(metadata))
     }
 
     pub fn attach(&mut self, attachment: &mcap::Attachment<'_>) -> McapResult<()> {
         self.flush()?;
-        self.write_to_archive(|writer| writer.attach(attachment))
+        self.write_to_archive(|writer| writer.archive.attach(attachment))
     }
 
     /// Flush waiting messages from every group, including groups below their target.
     pub fn flush(&mut self) -> McapResult<()> {
-        self.active()?;
-        for index in 0..self.groups.len() {
-            self.flush_group(index)?;
-        }
-        self.write_to_archive(Writer::flush)
+        self.write_to_archive(|writer| {
+            for chunk in writer.buffers.take_chunks() {
+                Self::write_chunk(&mut writer.archive, chunk)?;
+            }
+            writer.archive.flush()
+        })
     }
 
     pub fn finish(&mut self) -> McapResult<()> {
@@ -268,9 +323,9 @@ impl<W: Write + Seek> GroupedWriter<W> {
         else {
             return Err(McapError::AttemptedWriteAfterFailure);
         };
-        let finish_result = writer.finish();
+        let finish_result = writer.archive.finish();
         // Upstream finish flushes the footer. Release the stream in both outcomes.
-        let _ = writer.into_inner();
+        let _ = writer.archive.into_inner();
         finish_result?;
         self.state = WriterState::Finished;
         Ok(())
@@ -280,5 +335,46 @@ impl<W: Write + Seek> GroupedWriter<W> {
 impl<W: Write + Seek> Drop for GroupedWriter<W> {
     fn drop(&mut self) {
         self.abandon_writer();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "Unexpected writer errors fail the test")]
+    fn a_write_flushes_expired_chunks_from_other_groups() {
+        let maximum_age = Duration::from_secs(1);
+        let mut buffers = ChunkBuffers::new(1024, BTreeMap::new(), Some(maximum_age)).unwrap();
+        buffers.register_channel(1, "camera");
+        buffers.register_channel(2, "telemetry");
+        let opened_at = Instant::now();
+        let camera_header = MessageHeader {
+            channel_id: 1,
+            sequence: 0,
+            log_time: 0,
+            publish_time: 0,
+        };
+        let telemetry_header = MessageHeader {
+            channel_id: 2,
+            ..camera_header
+        };
+        assert_eq!(
+            buffers
+                .push(camera_header, b"frame", opened_at)
+                .unwrap()
+                .count(),
+            0
+        );
+
+        let ready: Vec<_> = buffers
+            .push(telemetry_header, b"pose", opened_at + maximum_age)
+            .unwrap()
+            .flat_map(|chunk| chunk.messages)
+            .map(|message| (message.header.channel_id, message.data))
+            .collect();
+
+        assert_eq!(ready, [(1, b"frame".to_vec())]);
     }
 }

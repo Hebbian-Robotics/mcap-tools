@@ -21,6 +21,7 @@ from enum import Enum, auto
 from fractions import Fraction
 from pathlib import Path
 from struct import error as StructError
+from typing import Self
 
 import av
 import lz4.frame
@@ -47,8 +48,7 @@ from ._native import (
 )
 from .h264 import (
     annex_b_nal_offsets_and_types,
-    ensure_access_unit_delimiter,
-    scan_picture_coding_types,
+    inspect_and_delimit_access_unit,
     split_annex_b_stream,
 )
 
@@ -553,37 +553,51 @@ def _decode_image(message: object, kind: _CameraKind, limits: CameraExportLimits
     ).reformat(format="rgb24")
 
 
+@dataclass(frozen=True, slots=True)
+class _H264ParameterSets:
+    sequence: bytes
+    picture: bytes
+
+    @classmethod
+    def from_access_unit(cls, payload: bytes, previous: Self | None) -> Self:
+        sequence = previous.sequence if previous is not None else None
+        picture = previous.picture if previous is not None else None
+        nal_offsets = annex_b_nal_offsets_and_types(payload)
+        for index, (start_offset, nal_type) in enumerate(nal_offsets):
+            if nal_type not in (7, 8):
+                continue
+            end_offset = nal_offsets[index + 1][0] if index + 1 < len(nal_offsets) else len(payload)
+            if nal_type == 7:
+                sequence = payload[start_offset:end_offset]
+            else:
+                picture = payload[start_offset:end_offset]
+        if sequence is None or picture is None:
+            raise McapMediaError("H.264 stream is missing its SPS or PPS")
+        return cls(sequence, picture)
+
+
 def _h264_packet(
-    message: object, limits: CameraExportLimits, parameter_sets: dict[int, bytes]
-) -> tuple[av.Packet, tuple[int, int] | None]:
+    message: object, limits: CameraExportLimits, previous_parameter_sets: _H264ParameterSets | None
+) -> tuple[av.Packet, _H264ParameterSets, tuple[int, int] | None]:
     if _field(message, "format") != "h264":
         raise McapMediaError("compressed video must use the h264 format")
-    payload = ensure_access_unit_delimiter(_frame_bytes(message))
-    coding = scan_picture_coding_types(payload)
+    payload, coding = inspect_and_delimit_access_unit(_frame_bytes(message))
     units = split_annex_b_stream(payload)
-    if coding.picture_count != 1 or coding.b_picture_count or len(units) != 1:
+    if coding.b_picture_count or len(units) != 1:
         raise McapMediaError("expected one H.264 picture without B-frames per message")
     # Codec configuration persists across access units. Later IDRs may omit
     # SPS/PPS, and an SPS-only update must still pass our dimension limits.
-    parameter_sets_changed = False
-    nal_offsets = annex_b_nal_offsets_and_types(payload)
-    for index, (start_offset, nal_type) in enumerate(nal_offsets):
-        if nal_type in (7, 8):
-            end_offset = nal_offsets[index + 1][0] if index + 1 < len(nal_offsets) else len(payload)
-            parameter_sets[nal_type] = payload[start_offset:end_offset]
-            parameter_sets_changed = True
-    if set(parameter_sets) != {7, 8}:
-        raise McapMediaError("H.264 stream is missing its SPS or PPS")
+    parameter_sets = _H264ParameterSets.from_access_unit(payload, previous_parameter_sets)
     dimensions = None
-    if parameter_sets_changed:
+    if parameter_sets != previous_parameter_sets:
         parser = av.CodecContext.create("h264", "r")
-        parser.parse(parameter_sets[7] + parameter_sets[8] + payload)
+        parser.parse(parameter_sets.sequence + parameter_sets.picture + payload)
         parser.parse(None)
         _require_dimensions(parser.width, parser.height, limits)
         dimensions = (parser.width, parser.height)
     packet = av.Packet(payload)
     packet.is_keyframe = units[0].is_keyframe
-    return packet, dimensions
+    return packet, parameter_sets, dimensions
 
 
 def _write_camera_video(
@@ -593,7 +607,7 @@ def _write_camera_video(
     limits: CameraExportLimits,
 ) -> int:
     stream: Stream | None = None
-    parameter_sets: dict[int, bytes] = {}
+    parameter_sets: _H264ParameterSets | None = None
     source_dimensions: tuple[int, int] | None = None
     duration_ns = 0
     timestamp_ticks = 0
@@ -609,7 +623,9 @@ def _write_camera_video(
         if not 0 < duration_ticks <= MAXIMUM_VIDEO_INTERVAL_TICKS:
             raise McapMediaError("camera frame interval is outside the MP4 timing range")
         if camera_kind is _CameraKind.H264:
-            packet, dimensions = _h264_packet(interval.message, limits, parameter_sets)
+            packet, parameter_sets, dimensions = _h264_packet(
+                interval.message, limits, parameter_sets
+            )
             if stream is None:
                 if not packet.is_keyframe or dimensions is None:
                     raise McapMediaError("H.264 recording must start with a configured keyframe")

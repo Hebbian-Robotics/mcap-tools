@@ -21,11 +21,11 @@ const reader = await McapIndexedReader.Initialize({
 });
 ```
 
-The server must support HEAD with Content-Length. Range responses avoid fetching
-the whole recording; a server returning the complete file is also supported.
-Cross-origin servers must allow the requests and expose Content-Length through
-CORS. Expose Content-Range as well to let the reader verify the response
-offset. Supply decompression handlers to the MCAP reader for compressed files.
+The server must support HEAD with Content-Length and respond to byte-range
+requests with HTTP 206 Partial Content.
+Cross-origin servers must allow the requests and expose Content-Length and
+Content-Range through CORS. Supply decompression handlers to the MCAP reader
+for compressed files.
 
 `compressedVideoData` extracts the data field from a
 [Foxglove CompressedVideo](https://docs.foxglove.dev/docs/visualization/message-schemas/compressed-video)
