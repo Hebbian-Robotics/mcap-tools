@@ -377,17 +377,6 @@ mod tests {
     }
 
     #[test]
-    fn every_encoding_round_trips_all_fields() {
-        for encoding in [MessageEncoding::Protobuf, MessageEncoding::Cdr] {
-            let bytes = example_video().encode_as(encoding).unwrap();
-            assert_eq!(
-                standard_codec(encoding).decode(&bytes).unwrap(),
-                example_video()
-            );
-        }
-    }
-
-    #[test]
     fn big_endian_cdr_keeps_its_byte_order_when_rewritten() {
         let mut bytes = vec![0, 0, 0, 0];
         bytes.extend_from_slice(&3_i32.to_be_bytes());

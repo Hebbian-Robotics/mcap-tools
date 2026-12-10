@@ -30,33 +30,32 @@ export function httpRangeReadable(url: string): IReadable {
         headers: { Range: `bytes=${offset}-${end - 1n}` },
         cache: "no-store",
       });
-      if (response.status !== 200 && response.status !== 206)
-        throw new Error(`Could not read the remote file: ${response.status}`);
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      // A server that ignores Range sends the whole file.
-      if (response.status === 200 && end <= BigInt(bytes.length))
-        return bytes.subarray(Number(offset), Number(end));
-      // Cross-origin responses can hide Content-Range from Fetch.
+      if (response.status !== 206) {
+        await response.body?.cancel();
+        throw new Error(
+          `Could not read the remote byte range: HTTP ${response.status}`,
+        );
+      }
       const contentRange = response.headers.get("content-range");
       const range = contentRange?.match(/^bytes (\d+)-(\d+)\/(\d+|\*)$/i);
       const [, firstByte, lastByte, total] = range ?? [];
       const matchesRange =
-        contentRange === null ||
-        (firstByte !== undefined &&
-          lastByte !== undefined &&
-          total !== undefined &&
-          BigInt(firstByte) === offset &&
-          BigInt(lastByte) === end - 1n &&
-          (total === "*" || BigInt(total) >= end));
-      if (
-        response.status === 206 &&
-        BigInt(bytes.length) === length &&
-        matchesRange
-      )
-        return bytes;
-      throw new Error(
-        "Remote file response did not contain the requested byte range",
-      );
+        firstByte !== undefined &&
+        lastByte !== undefined &&
+        total !== undefined &&
+        BigInt(firstByte) === offset &&
+        BigInt(lastByte) === end - 1n &&
+        (total === "*" || BigInt(total) >= end);
+      if (!matchesRange) {
+        await response.body?.cancel();
+        throw new Error("Remote file response had a mismatched byte range");
+      }
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (BigInt(bytes.length) !== length)
+        throw new Error(
+          "Remote file response had an incorrect byte range length",
+        );
+      return bytes;
     },
   };
 }

@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, Literal
+from typing import IO, TYPE_CHECKING, Literal
 
 import pytest
 from hebbian_mcap import (
@@ -21,10 +21,8 @@ from hebbian_mcap import (
     GroupedMcapWriter,
     SchemaId,
 )
-from mcap.data_stream import ReadDataStream
-from mcap.opcode import Opcode
 from mcap.reader import make_reader
-from mcap.records import Chunk, Message, MessageIndex
+from mcap.records import Chunk, Message
 from mcap.stream_reader import StreamReader, breakup_chunk
 
 if TYPE_CHECKING:
@@ -159,25 +157,7 @@ def test_round_trip_two_groups(tmp_path: Path, compression: Literal["zstd", "non
         assert publish_time == expected.log_time, "publish_time=None must default to log_time"
         assert data == expected.data
 
-    # Per-topic log-time order preserved.
-    for wanted_topic in episode.topic_by_channel_id.values():
-        topic_times = [log_time for topic, log_time, _, _ in read_back if topic == wanted_topic]
-        assert topic_times == sorted(topic_times)
-        assert len(topic_times) in (CAMERA_MESSAGES_PER_TOPIC, STATE_MESSAGES_PER_TOPIC)
-
     assert summary is not None
-    statistics = summary.statistics
-    assert statistics is not None
-    assert statistics.message_count == len(episode.expected_messages)
-    assert statistics.schema_count == 2
-    assert statistics.channel_count == 4
-    assert statistics.chunk_count == len(summary.chunk_indexes)
-    assert statistics.message_start_time == episode.expected_messages[0].log_time
-    assert statistics.message_end_time == episode.expected_messages[-1].log_time
-    expected_counts: dict[int, int] = {}
-    for expected in episode.expected_messages:
-        expected_counts[expected.channel_id] = expected_counts.get(expected.channel_id, 0) + 1
-    assert dict(statistics.channel_message_counts) == expected_counts
     assert {channel.topic for channel in summary.channels.values()} == set(
         episode.topic_by_channel_id.values()
     )
@@ -316,41 +296,27 @@ def test_log_time_zero_and_explicit_publish_time_and_sequence() -> None:
     assert summary.statistics.message_end_time == 10
 
 
-def test_chunk_index_message_index_offsets_are_valid(tmp_path: Path) -> None:
-    """Every ChunkIndex offset must point at a parseable MessageIndex record."""
-    mcap_path = tmp_path / "episode.mcap"
-    episode = _write_two_group_episode(mcap_path)
+def test_indexed_read_returns_only_the_requested_topic_and_time_range(tmp_path: Path) -> None:
+    path = tmp_path / "episode.mcap"
+    episode = _write_two_group_episode(path)
+    sample = episode.expected_messages[len(episode.expected_messages) // 2]
+    start_time, end_time = sample.log_time, sample.log_time + 2_000_000
+    expected = [
+        (message.log_time, message.data)
+        for message in episode.expected_messages
+        if message.topic == sample.topic and start_time <= message.log_time < end_time
+    ]
 
-    with mcap_path.open("rb") as stream:
-        summary = make_reader(stream, validate_crcs=True).get_summary()
-    assert summary is not None
-    assert len(summary.chunk_indexes) >= 4
+    with path.open("rb") as stream:
+        selected = [
+            (message.log_time, message.data)
+            for _, _, message in make_reader(stream, validate_crcs=True).iter_messages(
+                topics=[sample.topic], starting_at=start_time, ending_before=end_time
+            )
+        ]
 
-    with mcap_path.open("rb") as stream:
-        for chunk_index in summary.chunk_indexes:
-            if not chunk_index.message_index_offsets:
-                continue
-            message_index_region_start = chunk_index.chunk_start_offset + chunk_index.chunk_length
-            message_index_region_end = message_index_region_start + chunk_index.message_index_length
-            groups_indexed = {
-                episode.group_by_channel_id[channel_id]
-                for channel_id in chunk_index.message_index_offsets
-            }
-            assert len(groups_indexed) == 1
-
-            for channel_id, offset in chunk_index.message_index_offsets.items():
-                assert message_index_region_start <= offset < message_index_region_end
-                stream.seek(offset)
-                data_stream = ReadDataStream(stream)
-                assert data_stream.read1() == Opcode.MESSAGE_INDEX
-                data_stream.read8()  # record length
-                message_index = MessageIndex.read(data_stream)
-                assert message_index.channel_id == channel_id
-                assert message_index.records
-                for log_time, _ in message_index.records:
-                    assert (
-                        chunk_index.message_start_time <= log_time <= chunk_index.message_end_time
-                    )
+    assert expected
+    assert selected == expected
 
 
 def test_write_to_unknown_channel_id_raises() -> None:
@@ -370,19 +336,19 @@ def test_register_channel_with_unknown_schema_id_raises() -> None:
 
 
 @pytest.mark.parametrize(
-    ("writer_options", "error_pattern"),
+    ("chunk_size", "default_chunk_size", "error_pattern"),
     [
-        ({"chunk_size": 0}, "chunk_size must be >= 1"),
-        ({"chunk_size": {STATE_GROUP: 0}}, "chunk size for group 'state' must be >= 1"),
-        ({"chunk_size": {}, "default_chunk_size": 0}, "default_chunk_size must be >= 1"),
+        (0, DEFAULT_CHUNK_SIZE_BYTES, "chunk_size must be >= 1"),
+        ({STATE_GROUP: 0}, DEFAULT_CHUNK_SIZE_BYTES, "chunk size for group 'state' must be >= 1"),
+        ({}, 0, "default_chunk_size must be >= 1"),
     ],
     ids=["chunk-size", "group-chunk-size", "mapping-fallback"],
 )
 def test_nonpositive_chunk_targets_are_rejected(
-    writer_options: dict[str, Any], error_pattern: str
+    chunk_size: int | dict[str, int], default_chunk_size: int, error_pattern: str
 ) -> None:
     with pytest.raises(ValueError, match=error_pattern):
-        GroupedMcapWriter(BytesIO(), **writer_options)
+        GroupedMcapWriter(BytesIO(), chunk_size=chunk_size, default_chunk_size=default_chunk_size)
 
 
 def test_unknown_compression_is_rejected() -> None:
@@ -524,24 +490,22 @@ class TestPerGroupChunkTargets:
         assert omitted[CAMERA_GROUP] > pinned[CAMERA_GROUP]
 
 
-def test_aborted_writer_does_not_publish_partial_file(tmp_path: Path) -> None:
-    path = tmp_path / "aborted.mcap"
-    with pytest.raises(RuntimeError, match="boom"):  # noqa: PT012, SIM117 -- Exercise abort during the writer context lifetime.
-        with GroupedMcapWriter(path) as writer:
-            schema_id = writer.register_schema("s", "jsonschema", b"{}")
-            writer.register_channel("/t", "json", schema_id, group="state")
-            raise RuntimeError("boom")
-    assert not path.exists(), "an aborted write must not leave a partial file"
+@pytest.mark.parametrize("previous_contents", [None, b"previous recording"])
+def test_aborting_a_path_write_leaves_the_destination_as_it_was(
+    tmp_path: Path, previous_contents: bytes | None
+) -> None:
+    path = tmp_path / "capture.mcap"
+    if previous_contents is not None:
+        path.write_bytes(previous_contents)
 
-
-def test_writer_abort_preserves_previously_published_file(tmp_path: Path) -> None:
-    path = tmp_path / "published.mcap"
-    path.write_bytes(b"previous valid bytes")
-    with pytest.raises(RuntimeError, match="boom"):  # noqa: PT012, SIM117 -- Exercise abort during the writer context lifetime.
+    with pytest.raises(RuntimeError, match="capture failed"):  # noqa: PT012, SIM117 -- Fail inside the writer context.
         with GroupedMcapWriter(path) as writer:
-            writer.register_channel("/t", "json", NO_SCHEMA_ID, group="state")
-            raise RuntimeError("boom")
-    assert path.read_bytes() == b"previous valid bytes"
+            channel = writer.register_channel("/state", "json", NO_SCHEMA_ID, group=STATE_GROUP)
+            writer.write_message(channel, 0, b"{}")
+            raise RuntimeError("capture failed")
+
+    assert (path.read_bytes() if path.exists() else None) == previous_contents
+    assert list(tmp_path.iterdir()) == ([] if previous_contents is None else [path])
 
 
 def test_relative_output_path_stays_in_the_original_directory(

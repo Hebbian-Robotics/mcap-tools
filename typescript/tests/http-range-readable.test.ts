@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import { expect, test } from "vitest";
 import { httpRangeReadable } from "../src/http-range-readable.js";
 
-test.each(["partial", "full", "short", "misaligned"] as const)(
+test.each(["partial", "full", "short", "misaligned", "unverified"] as const)(
   "reads or rejects a %s response to a byte range request",
   async (responseKind) => {
     const content = Buffer.from("recording bytes");
@@ -16,10 +16,13 @@ test.each(["partial", "full", "short", "misaligned"] as const)(
       if (responseKind !== "full" && range) {
         const start = Number(range[1]) + Number(responseKind === "misaligned");
         const end = Number(range[2]) + Number(responseKind === "misaligned");
+        if (responseKind !== "unverified")
+          response.setHeader(
+            "content-range",
+            `bytes ${start}-${end}/${content.length}`,
+          );
         response
-          .writeHead(206, {
-            "content-range": `bytes ${start}-${end}/${content.length}`,
-          })
+          .writeHead(206)
           .end(content.subarray(start, end + Number(responseKind !== "short")));
       } else response.end(content);
     });
@@ -33,7 +36,7 @@ test.each(["partial", "full", "short", "misaligned"] as const)(
         `http://127.0.0.1:${address.port}/recording.mcap`,
       );
       expect(await readable.size()).toBe(BigInt(content.length));
-      if (responseKind === "short" || responseKind === "misaligned") {
+      if (responseKind !== "partial") {
         await expect(readable.read(3n, 6n)).rejects.toThrow("byte range");
       } else {
         expect(new TextDecoder().decode(await readable.read(3n, 6n))).toBe(
