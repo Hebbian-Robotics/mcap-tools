@@ -3,49 +3,119 @@ import { RecordingClock, type SyncedClip } from "../src/playback-clock.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
-test("a failed active clip does not hold other cameras or the recording clock", () => {
+function stubFrames() {
   let nextFrame: FrameRequestCallback | undefined;
   vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
     nextFrame = callback;
     return 1;
   });
-  function clip(readyState: number): SyncedClip {
-    const video = {
-      seeking: false,
-      readyState,
-      paused: true,
-      currentTime: 0,
-      playbackRate: 1,
-      play() {
-        this.paused = false;
-        return Promise.resolve();
-      },
-      pause() {
-        this.paused = true;
-      },
-    };
-    return {
-      video: video as HTMLVideoElement,
-      startTime: 0,
-      durationSeconds: 10,
-      failed: false,
-      setIdle: () => {},
-      cacheLocally: async () => {},
-    };
-  }
+  return (now: number) => nextFrame?.(now);
+}
+
+function clip(
+  readyState: number,
+  overrides: Partial<SyncedClip> = {},
+): SyncedClip {
+  const video = {
+    seeking: false,
+    readyState,
+    paused: true,
+    currentTime: 0,
+    playbackRate: 1,
+    play() {
+      this.paused = false;
+      return Promise.resolve();
+    },
+    pause() {
+      this.paused = true;
+    },
+  };
+  return {
+    video: video as HTMLVideoElement,
+    startTime: 0,
+    durationSeconds: 10,
+    failed: false,
+    setIdle: () => {},
+    cacheLocally: async () => {},
+    ...overrides,
+  };
+}
+
+test("a failed active clip does not hold other cameras or the recording clock", () => {
+  const tick = stubFrames();
   const failedClip = clip(0);
   const workingClip = clip(4);
   const clock = new RecordingClock(0, 10, [failedClip, workingClip]);
   clock.play();
-  nextFrame?.(0);
+  tick(0);
   expect(clock.buffering).toBe(true);
   expect(workingClip.video.paused).toBe(true);
   Object.defineProperty(failedClip, "failed", { value: true });
-  nextFrame?.(1000);
+  tick(1000);
   expect(clock.buffering).toBe(false);
   expect(clock.currentTime).toBe(1);
   expect(workingClip.video.currentTime).toBe(1);
   expect(workingClip.video.paused).toBe(false);
+});
+
+test("continuous playback stops at the earliest crossed loading clip", () => {
+  const tick = stubFrames();
+  const firstIdle = vi.fn();
+  const laterIdle = vi.fn();
+  const first = clip(0, {
+    startTime: 1,
+    durationSeconds: 0.2,
+    setIdle: firstIdle,
+  });
+  const later = clip(0, {
+    startTime: 1.5,
+    durationSeconds: 0.2,
+    setIdle: laterIdle,
+  });
+  const failed = clip(0, {
+    startTime: 0.93,
+    durationSeconds: 0.2,
+    failed: true,
+  });
+  const empty = clip(0, { startTime: 0.95, durationSeconds: 0 });
+  const ready = clip(4, { startTime: 0.97, durationSeconds: 0.2 });
+  const clock = new RecordingClock(0.9, 3, [
+    later,
+    ready,
+    failed,
+    empty,
+    first,
+  ]);
+
+  clock.play();
+  tick(0);
+  tick(1000);
+  expect(clock.currentTime).toBe(1);
+  expect(clock.buffering).toBe(true);
+  expect(firstIdle).toHaveBeenLastCalledWith(false);
+  expect(first.video.paused).toBe(false);
+  expect(laterIdle).toHaveBeenLastCalledWith(true);
+
+  tick(1100);
+  expect(clock.currentTime).toBe(1);
+  Object.defineProperty(first.video, "readyState", { value: 4 });
+  tick(1150);
+  expect(clock.buffering).toBe(false);
+  expect(clock.currentTime).toBeCloseTo(1.05);
+});
+
+test("skimming advances past crossed loading clips without buffering", () => {
+  const tick = stubFrames();
+  const loading = clip(0, { startTime: 1, durationSeconds: 0.2 });
+  const clock = new RecordingClock(0.9, 3, [loading]);
+  clock.playbackRate = 8;
+
+  clock.play();
+  tick(0);
+  tick(100);
+  expect(clock.currentTime).toBeCloseTo(1.7);
+  expect(clock.buffering).toBe(false);
+  expect(loading.video.paused).toBe(true);
 });
 
 test("destroying the clock during notification stops the animation loop", () => {
