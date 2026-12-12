@@ -3,74 +3,31 @@ import { RecordingClock, type SyncedClip } from "../src/playback-clock.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
-test("a failed active clip does not hold other cameras or the recording clock", () => {
-  let nextFrame: FrameRequestCallback | undefined;
-  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
-    nextFrame = callback;
-    return 1;
-  });
-  function clip(readyState: number): SyncedClip {
-    const video = {
-      seeking: false,
-      readyState,
-      paused: true,
-      currentTime: 0,
-      playbackRate: 1,
-      play() {
-        this.paused = false;
-        return Promise.resolve();
-      },
-      pause() {
-        this.paused = true;
-      },
-    };
-    return {
-      video: video as HTMLVideoElement,
-      startTime: 0,
-      durationSeconds: 10,
-      failed: false,
-      setIdle: () => {},
-      cacheLocally: async () => {},
-    };
-  }
-  const failedClip = clip(0);
-  const workingClip = clip(4);
-  const clock = new RecordingClock(0, 10, [failedClip, workingClip]);
-  clock.play();
-  nextFrame?.(0);
-  expect(clock.buffering).toBe(true);
-  expect(workingClip.video.paused).toBe(true);
-  Object.defineProperty(failedClip, "failed", { value: true });
-  nextFrame?.(1000);
-  expect(clock.buffering).toBe(false);
-  expect(clock.currentTime).toBe(1);
-  expect(workingClip.video.currentTime).toBe(1);
-  expect(workingClip.video.paused).toBe(false);
-});
-
-test("destroying the clock during notification stops the animation loop", () => {
-  const callbacks: FrameRequestCallback[] = [];
-  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) =>
-    callbacks.push(callback),
-  );
-  vi.stubGlobal("cancelAnimationFrame", () => {});
-  const clock = new RecordingClock(0, 10, []);
-  clock.onChange(() => clock.destroy());
-  callbacks.shift()?.(0);
-  expect(callbacks).toHaveLength(0);
-});
-
-test("destroy during setIdle stops the current frame and its successors", () => {
+function animationFrames() {
   const pending = new Map<number, FrameRequestCallback>();
-  let frame = 0;
+  let frameId = 0;
   vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
-    pending.set(++frame, callback);
-    return frame;
+    pending.set(++frameId, callback);
+    return frameId;
   });
   vi.stubGlobal("cancelAnimationFrame", (id: number) => pending.delete(id));
+  return {
+    pending,
+    tick(now: number) {
+      expect(pending.size).toBeGreaterThan(0);
+      for (const id of [...pending.keys()]) {
+        const callback = pending.get(id);
+        pending.delete(id);
+        callback?.(now);
+      }
+    },
+  };
+}
+
+function cameraClip(readyState: number): SyncedClip & { failed: boolean } {
   const video = {
     seeking: false,
-    readyState: 4,
+    readyState,
     paused: true,
     currentTime: 0,
     playbackRate: 1,
@@ -82,35 +39,61 @@ test("destroy during setIdle stops the current frame and its successors", () => 
       this.paused = true;
     },
   };
-  const play = vi.spyOn(video, "play");
-  const laterIdle = vi.fn();
-  const laterListener = vi.fn();
-  const clip: SyncedClip = {
+  return {
     video: video as HTMLVideoElement,
     startTime: 0,
-    durationSeconds: 1,
+    durationSeconds: 10,
     failed: false,
     setIdle: () => {},
     cacheLocally: async () => {},
   };
-  const clock = new RecordingClock(0, 1, [
-    clip,
-    { ...clip, setIdle: laterIdle },
-  ]);
-  clip.setIdle = () => clock.destroy();
+}
+
+test("a failed active clip does not hold other cameras or the recording clock", () => {
+  const frames = animationFrames();
+  const failedClip = cameraClip(0);
+  const workingClip = cameraClip(4);
+  const clock = new RecordingClock(0, 10, [failedClip, workingClip]);
+  clock.play();
+  frames.tick(0);
+  expect(clock.buffering).toBe(true);
+  expect(workingClip.video.paused).toBe(true);
+  failedClip.failed = true;
+  frames.tick(1000);
+  expect(clock.buffering).toBe(false);
+  expect(clock.currentTime).toBe(1);
+  expect(workingClip.video.currentTime).toBe(1);
+  expect(workingClip.video.paused).toBe(false);
+});
+
+test("destroying the clock during notification stops the animation loop", () => {
+  const frames = animationFrames();
+  const clock = new RecordingClock(0, 10, []);
+  const destroyOnChange = vi.fn(() => clock.destroy());
+  clock.onChange(destroyOnChange);
+  frames.tick(0);
+  expect(destroyOnChange).toHaveBeenCalled();
+  expect(frames.pending.size).toBe(0);
+});
+
+test("destroy during setIdle stops the current frame and its successors", () => {
+  const frames = animationFrames();
+  const firstClip = cameraClip(4);
+  const secondClip = cameraClip(4);
+  const play = vi.spyOn(firstClip.video, "play");
+  const laterListener = vi.fn();
+  const clock = new RecordingClock(0, 1, [firstClip, secondClip]);
+  firstClip.setIdle = vi.fn(() => clock.destroy());
+  secondClip.setIdle = vi.fn();
   clock.onChange(laterListener);
   clock.play();
-  const tick = (now: number) => {
-    const callbacks = [...pending.values()];
-    pending.clear();
-    for (const callback of callbacks) callback(now);
-  };
-  tick(0);
-  expect(pending.size).toBe(0);
-  expect(video.paused).toBe(true);
-  expect(laterListener).not.toHaveBeenCalled();
+  frames.tick(0);
+  expect(firstClip.setIdle).toHaveBeenCalled();
+  expect(firstClip.video.paused).toBe(true);
   expect(play).not.toHaveBeenCalled();
-  expect(laterIdle).not.toHaveBeenCalled();
+  expect(secondClip.setIdle).not.toHaveBeenCalled();
+  expect(laterListener).not.toHaveBeenCalled();
+  expect(frames.pending.size).toBe(0);
   clock.destroy();
-  expect(pending.size).toBe(0);
+  expect(frames.pending.size).toBe(0);
 });

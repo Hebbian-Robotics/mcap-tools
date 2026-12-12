@@ -37,7 +37,15 @@ test.each(["partial", "full", "short", "misaligned", "unverified"] as const)(
       );
       expect(await readable.size()).toBe(BigInt(content.length));
       if (responseKind !== "partial") {
-        await expect(readable.read(3n, 6n)).rejects.toThrow("byte range");
+        const expectedErrors = {
+          full: "HTTP 200",
+          short: "incorrect byte range length",
+          misaligned: "mismatched byte range",
+          unverified: "mismatched byte range",
+        };
+        await expect(readable.read(3n, 6n)).rejects.toThrow(
+          expectedErrors[responseKind],
+        );
       } else {
         expect(new TextDecoder().decode(await readable.read(3n, 6n))).toBe(
           "ording",

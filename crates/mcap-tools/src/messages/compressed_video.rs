@@ -382,12 +382,15 @@ mod tests {
         bytes.extend_from_slice(&3_i32.to_be_bytes());
         bytes.extend_from_slice(&7_u32.to_be_bytes());
         bytes.extend_from_slice(&[0, 0, 0, 5, b'l', b'e', b'f', b't', 0, 0, 0, 0]);
+        let mut expected = bytes.clone();
         bytes.extend_from_slice(&[0, 0, 0, 5, 0, 0, 1, 9, 240, 0, 0, 0]);
-        bytes.extend_from_slice(&[0, 0, 0, 5, b'h', b'2', b'6', b'4', 0]);
+        expected.extend_from_slice(&[0, 0, 0, 3, b'n', b'e', b'w', 0]);
+        let format = b"\0\0\0\x05h264\0";
+        bytes.extend_from_slice(format);
+        expected.extend_from_slice(format);
         let codec = standard_codec(MessageEncoding::Cdr);
         assert_eq!(codec.decode(&bytes).unwrap(), example_video());
-        let unchanged = codec.replace_data(&bytes, &[0, 0, 1, 9, 240]).unwrap();
-        assert_eq!(unchanged, bytes);
+        assert_eq!(codec.replace_data(&bytes, b"new").unwrap(), expected);
     }
 
     #[test]
@@ -423,7 +426,7 @@ mod tests {
     fn truncated_messages_are_errors() {
         let codec = standard_codec(MessageEncoding::Cdr);
         let bytes = example_video().encode_as(MessageEncoding::Cdr).unwrap();
-        for length in 0..bytes.len() - 1 {
+        for length in 0..bytes.len() {
             assert!(codec.decode(&bytes[..length]).is_err());
             assert!(codec.replace_data(&bytes[..length], b"new").is_err());
         }
