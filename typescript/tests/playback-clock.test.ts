@@ -97,3 +97,66 @@ test("destroy during setIdle stops the current frame and its successors", () => 
   clock.destroy();
   expect(frames.pending.size).toBe(0);
 });
+
+test("continuous playback stops at the earliest crossed loading clip", () => {
+  const frames = animationFrames();
+  const firstIdle = vi.fn();
+  const laterIdle = vi.fn();
+  const first = {
+    ...cameraClip(0),
+    startTime: 1,
+    durationSeconds: 0.2,
+    setIdle: firstIdle,
+  };
+  const later = {
+    ...cameraClip(0),
+    startTime: 1.5,
+    durationSeconds: 0.2,
+    setIdle: laterIdle,
+  };
+  const failed = {
+    ...cameraClip(0),
+    startTime: 0.93,
+    durationSeconds: 0.2,
+    failed: true,
+  };
+  const empty = { ...cameraClip(0), startTime: 0.95, durationSeconds: 0 };
+  const ready = { ...cameraClip(4), startTime: 0.97, durationSeconds: 0.2 };
+  const clock = new RecordingClock(0.9, 3, [
+    later,
+    ready,
+    failed,
+    empty,
+    first,
+  ]);
+
+  clock.play();
+  frames.tick(0);
+  frames.tick(1000);
+  expect(clock.currentTime).toBe(1);
+  expect(clock.buffering).toBe(true);
+  expect(firstIdle).toHaveBeenLastCalledWith(false);
+  expect(first.video.paused).toBe(false);
+  expect(laterIdle).toHaveBeenLastCalledWith(true);
+
+  frames.tick(1100);
+  expect(clock.currentTime).toBe(1);
+  Object.defineProperty(first.video, "readyState", { value: 4 });
+  frames.tick(1150);
+  expect(clock.buffering).toBe(false);
+  expect(clock.currentTime).toBeCloseTo(1.05);
+});
+
+test("skimming advances past crossed loading clips without buffering", () => {
+  const frames = animationFrames();
+  const loading = { ...cameraClip(0), startTime: 1, durationSeconds: 0.2 };
+  const clock = new RecordingClock(0.9, 3, [loading]);
+  clock.playbackRate = 8;
+
+  clock.play();
+  frames.tick(0);
+  frames.tick(100);
+  expect(clock.currentTime).toBeCloseTo(1.7);
+  expect(clock.buffering).toBe(false);
+  expect(loading.video.paused).toBe(true);
+});

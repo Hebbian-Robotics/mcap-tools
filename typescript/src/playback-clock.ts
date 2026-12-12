@@ -25,6 +25,13 @@ const HAVE_FUTURE_DATA = 3;
 // keyframe a second keeps those jumps cheap.
 export const MAXIMUM_CONTINUOUS_PLAYBACK_RATE = 4;
 
+function clipIsLoading(clip: SyncedClip): boolean {
+  return (
+    !clip.failed &&
+    (clip.video.seeking || clip.video.readyState < HAVE_FUTURE_DATA)
+  );
+}
+
 export type ClockListener = (
   currentTime: number,
   playing: boolean,
@@ -95,11 +102,13 @@ export class RecordingClock {
     this.lastFrameAt = now;
     const mode = this.playbackMode();
     if (mode === "playing" || mode === "skimming") {
-      this.currentTime += elapsedSeconds * this.playbackRate;
-      if (this.currentTime >= this.endTime) {
-        this.currentTime = this.endTime;
-        this.playing = false;
-      }
+      const targetTime = Math.min(
+        this.endTime,
+        this.currentTime + elapsedSeconds * this.playbackRate,
+      );
+      this.currentTime =
+        mode === "playing" ? this.stopAtLoadingClip(targetTime) : targetTime;
+      if (this.currentTime >= this.endTime) this.playing = false;
     }
     this.syncClips(this.playbackMode());
     this.notify();
@@ -119,11 +128,23 @@ export class RecordingClock {
 
   private activeClipIsLoading(): boolean {
     return this.clips.some(
-      (clip) =>
-        !clip.failed &&
-        this.clipOffset(clip) !== null &&
-        (clip.video.seeking || clip.video.readyState < HAVE_FUTURE_DATA),
+      (clip) => this.clipOffset(clip) !== null && clipIsLoading(clip),
     );
+  }
+
+  private stopAtLoadingClip(targetTime: number): number {
+    // An animation frame can cross an entire clip without sampling its time range.
+    let nextTime = targetTime;
+    for (const clip of this.clips) {
+      if (
+        clip.startTime > this.currentTime &&
+        clip.startTime < nextTime &&
+        clip.durationSeconds > 0 &&
+        clipIsLoading(clip)
+      )
+        nextTime = clip.startTime;
+    }
+    return nextTime;
   }
 
   // Seconds into the clip, or null while the clock is outside it.
