@@ -33,6 +33,8 @@
   },
   "dependencies": {
     "@mcap/core": "^2.4.0",
+    "ky": "2.2.0",
+    "lru-cache": "11.5.4",
     "mediabunny": "^1.65.2"
   },
   "devDependencies": {

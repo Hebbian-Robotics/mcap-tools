@@ -60,8 +60,15 @@
               "options": {
                 "patterns": [
                   {
-                    "group": ["**", "!@mcap/core", "!mediabunny", "!./**"],
-                    "message": "Browser MCAP utilities depend on generic media libraries and local utilities, not consumer applications or UI frameworks."
+                    "group": [
+                      "**",
+                      "!@mcap/core",
+                      "!mediabunny",
+                      "!ky",
+                      "!lru-cache",
+                      "!./**"
+                    ],
+                    "message": "Keep browser MCAP utilities independent of consumer applications and UI frameworks."
                   }
                 ]
               }
