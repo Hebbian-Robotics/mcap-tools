@@ -44,7 +44,8 @@ def test_scan_measures_reorder_depth_and_trailing_tail() -> None:
     [
         pytest.param(b"\x00", "first_mb_in_slice", id="missing-stop-bit"),
         pytest.param(b"\x04", "first_mb_in_slice", id="truncated-suffix"),
-        pytest.param(bytes(64), "first_mb_in_slice", id="overlong-prefix"),
+        # A complete code with 33 leading zeros isolates the width limit from truncation.
+        pytest.param(_slice_header_rbsp(2**33 - 1, 2), "first_mb_in_slice", id="overlong-prefix"),
         pytest.param(b"\x80", "slice_type", id="truncated-slice-type"),
         pytest.param(_slice_header_rbsp(0, 10), "slice_type", id="unknown-slice-type"),
     ],
@@ -63,20 +64,23 @@ def test_malformed_slice_cannot_be_counted_classified_or_delimited(
 
 
 @pytest.mark.parametrize(
-    "stream",
+    ("stream", "error_pattern"),
     [
-        pytest.param(b"garbage", id="missing-delimiter"),
+        pytest.param(b"garbage", "no access-unit delimiter", id="missing-delimiter"),
         pytest.param(
             _ANNEX_B_4_BYTE_START_CODE
             + _IDR_NAL_HEADER
             + _slice_header_rbsp(0, 2)
             + b"\x00\x00\x01\x09\xf0",
+            "precedes the first access-unit delimiter",
             id="picture-before-delimiter",
         ),
     ],
 )
-def test_split_rejects_streams_without_an_initial_picture_boundary(stream: bytes) -> None:
-    with pytest.raises(ValueError, match="aud=1"):
+def test_split_rejects_streams_without_an_initial_picture_boundary(
+    stream: bytes, error_pattern: str
+) -> None:
+    with pytest.raises(ValueError, match=error_pattern):
         split_annex_b_stream(stream)
 
 

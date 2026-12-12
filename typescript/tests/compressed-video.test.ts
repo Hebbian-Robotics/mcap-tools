@@ -68,15 +68,29 @@ test("an empty clip is refused instead of producing an unusable movie", async ()
 });
 
 test.each([
-  [0x1a, 3, 1],
-  [0x22, 3, 1],
-  [0x21, 1, 2],
-  [0x25, 1, 2],
-  [0x1a, ...Array<number>(10).fill(0xff)],
-  [0, 0x1a, 0],
-])("malformed video protobuf is rejected: %j", (...encoded) => {
-  expect(() => compressedVideoData(new Uint8Array(encoded))).toThrow();
-});
+  ["short data", [0x1a, 3, 1], "Truncated video message"],
+  ["short bytes", [0x22, 3, 1], "Truncated video message"],
+  ["short fixed64", [0x21, 1, 2], "Truncated video message"],
+  ["short fixed32", [0x25, 1, 2], "Truncated video message"],
+  [
+    "overlong length",
+    [0x1a, ...Array<number>(10).fill(0xff)],
+    "Invalid video message varint",
+  ],
+  [
+    "overflowing uint64",
+    [0x20, ...Array<number>(9).fill(0xff), 2],
+    "Invalid video message varint",
+  ],
+  ["field zero", [0, 0], "Invalid video message field"],
+] as const)(
+  "rejects malformed protobuf after valid video data: %s",
+  (_, suffix, error) => {
+    // A missing payload must not mask a skipped or malformed trailing field.
+    const encoded = Uint8Array.of(0x1a, 1, 42, ...suffix);
+    expect(() => compressedVideoData(encoded)).toThrow(error);
+  },
+);
 
 test("video payload survives unknown uint64 and length-delimited fields", () => {
   const encoded = new Uint8Array([

@@ -1,17 +1,11 @@
-"""Conformance tests for the canonical MCAP writer's topic-group chunking.
-
-The written files must be spec-conforming MCAP readable by the stock ``mcap``
-package: round-trip through ``SeekingReader`` with CRC validation, correct
-summary/statistics/index bookkeeping, and -- the whole point -- chunks that
-never mix channels from different topic groups.
-"""
+"""Grouped output must be readable through both physical records and MCAP indexes."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import Counter
 from io import BytesIO
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 import pytest
 from hebbian_mcap import (
@@ -22,7 +16,7 @@ from hebbian_mcap import (
     SchemaId,
 )
 from mcap.reader import make_reader
-from mcap.records import Chunk, Message
+from mcap.records import Attachment, Chunk, Message, Metadata
 from mcap.stream_reader import StreamReader, breakup_chunk
 
 if TYPE_CHECKING:
@@ -31,188 +25,99 @@ if TYPE_CHECKING:
 CAMERA_GROUP = "cameras"
 STATE_GROUP = "state"
 
-# Small enough that both the ~600 KB camera stream and the ~230 KB state
-# stream split into several chunks.
-TEST_CHUNK_SIZE_BYTES = 64 * 1024
 
-CAMERA_MESSAGES_PER_TOPIC = 100
-STATE_MESSAGES_PER_TOPIC = 500
+def _assert_grouped_chunks(path: Path, group_by_channel: dict[int, str], compression: str) -> None:
+    counts: Counter[str] = Counter()
+    previous_end: dict[str, int] = {}
+    with path.open("rb") as stream:
+        for chunk in StreamReader(stream, emit_chunks=True).records:
+            if not isinstance(chunk, Chunk):
+                continue
+            assert chunk.compression == compression
+            if not compression:
+                assert len(chunk.data) == chunk.uncompressed_size
+            groups = {
+                group_by_channel[record.channel_id]
+                for record in breakup_chunk(chunk, validate_crc=True)
+                if isinstance(record, Message)
+            }
+            if not groups:  # A chunk can contain just definitions.
+                continue
+            assert len(groups) == 1
+            group = groups.pop()
+            assert chunk.message_start_time >= previous_end.get(group, 0)
+            previous_end[group] = chunk.message_end_time
+            counts[group] += 1
 
-
-@dataclass(frozen=True)
-class ExpectedMessage:
-    channel_id: ChannelId
-    topic: str
-    log_time: int
-    data: bytes
-
-
-@dataclass(frozen=True)
-class WrittenEpisode:
-    """What the writer was fed, for asserting against what the reader sees."""
-
-    # In write order, which is global ascending log_time (all times unique).
-    expected_messages: list[ExpectedMessage]
-    topic_by_channel_id: dict[int, str]
-    group_by_channel_id: dict[int, str]
-
-
-def _camera_payload(topic: str, message_index: int) -> bytes:
-    seed_byte = (len(topic) * 31 + message_index * 7) % 256
-    return topic.encode() + bytes((seed_byte + j) % 256 for j in range(3000))
+    assert counts[CAMERA_GROUP] >= 2
+    assert counts[STATE_GROUP] >= 2
 
 
-def _state_payload(topic: str, message_index: int) -> bytes:
-    seed_byte = (len(topic) * 17 + message_index * 5) % 256
-    return topic.encode() + bytes((seed_byte + j) % 256 for j in range(180))
+@pytest.mark.parametrize(("compression", "wire_encoding"), [("zstd", "zstd"), ("none", "")])
+def test_round_trip_two_groups(tmp_path: Path, compression: str, wire_encoding: str) -> None:
+    path = tmp_path / "episode.mcap"
+    expected: list[tuple[str, int, int, bytes]] = []
+    group_by_channel: dict[int, str] = {}
+    with GroupedMcapWriter(path, chunk_size=4096, compression=compression) as writer:
+        camera = writer.register_schema("camera_schema", "protobuf", b"\x01\x02\x03")
+        state = writer.register_schema("state_schema", "jsonschema", b"{}")
+        channels: dict[str, ChannelId] = {}
+        for topic, encoding, schema, group in (
+            ("/cam/left", "protobuf", camera, CAMERA_GROUP),
+            ("/cam/right", "protobuf", camera, CAMERA_GROUP),
+            ("/state/joint", "json", state, STATE_GROUP),
+            ("/state/gripper", "json", state, STATE_GROUP),
+        ):
+            channels[topic] = writer.register_channel(topic, encoding, schema, group=group)
+            group_by_channel[channels[topic]] = group
 
+        # Larger, less frequent camera messages force the groups to flush at different times.
+        for tick in range(24):
+            for offset, (topic, channel) in enumerate(channels.items(), start=1):
+                is_camera = group_by_channel[channel] == CAMERA_GROUP
+                if is_camera and tick % 3:
+                    continue
+                timestamp = tick * 10 + offset
+                payload = f"{topic}:{tick}".encode() + b"\x00\xff" * (512 if is_camera else 90)
+                writer.write_message(channel, timestamp, payload)
+                expected.append((topic, timestamp, timestamp, payload))
 
-def _write_two_group_episode(
-    output: Path | IO[bytes], compression: Literal["zstd", "none"] = "zstd"
-) -> WrittenEpisode:
-    """Write cameras (2 topics, big messages) and state (2 topics, small messages).
-
-    Messages are written interleaved in global log-time order; every log_time
-    is unique by construction (distinct per-topic offsets modulo the strides).
-    """
-    with GroupedMcapWriter(
-        output, chunk_size=TEST_CHUNK_SIZE_BYTES, compression=compression
-    ) as writer:
-        camera_schema_id = writer.register_schema("camera_schema", "protobuf", b"\x01\x02\x03")
-        state_schema_id = writer.register_schema("state_schema", "jsonschema", b"{}")
-
-        topic_by_channel_id: dict[int, str] = {}
-        group_by_channel_id: dict[int, str] = {}
-        channel_id_by_topic: dict[str, ChannelId] = {}
-        for topic, schema_id, group in [
-            ("/cam/left", camera_schema_id, CAMERA_GROUP),
-            ("/cam/right", camera_schema_id, CAMERA_GROUP),
-            ("/state/joint", state_schema_id, STATE_GROUP),
-            ("/state/gripper", state_schema_id, STATE_GROUP),
-        ]:
-            channel_id = writer.register_channel(topic, "protobuf", schema_id, group=group)
-            topic_by_channel_id[channel_id] = topic
-            group_by_channel_id[channel_id] = group
-            channel_id_by_topic[topic] = channel_id
-
-        timeline: list[ExpectedMessage] = []
-        for i in range(CAMERA_MESSAGES_PER_TOPIC):
-            for topic, time_offset in [("/cam/left", 1), ("/cam/right", 2)]:
-                timeline.append(
-                    ExpectedMessage(
-                        channel_id=channel_id_by_topic[topic],
-                        topic=topic,
-                        log_time=1_000_000 * i + time_offset,
-                        data=_camera_payload(topic, i),
-                    )
-                )
-        for k in range(STATE_MESSAGES_PER_TOPIC):
-            for topic, time_offset in [("/state/joint", 3), ("/state/gripper", 4)]:
-                timeline.append(
-                    ExpectedMessage(
-                        channel_id=channel_id_by_topic[topic],
-                        topic=topic,
-                        log_time=200_000 * k + time_offset,
-                        data=_state_payload(topic, k),
-                    )
-                )
-        timeline.sort(key=lambda expected: expected.log_time)
-
-        for expected in timeline:
-            writer.write_message(expected.channel_id, expected.log_time, expected.data)
-
-    return WrittenEpisode(
-        expected_messages=timeline,
-        topic_by_channel_id=topic_by_channel_id,
-        group_by_channel_id=group_by_channel_id,
-    )
-
-
-@pytest.mark.parametrize("compression", ["zstd", "none"])
-def test_round_trip_two_groups(tmp_path: Path, compression: Literal["zstd", "none"]) -> None:
-    mcap_path = tmp_path / "episode.mcap"
-    episode = _write_two_group_episode(mcap_path, compression=compression)
-
-    if compression == "none":
-        for chunk in _read_raw_chunks(mcap_path):
-            assert chunk.compression == ""
-            assert len(chunk.data) == chunk.uncompressed_size
-
-    with mcap_path.open("rb") as stream:
+    with path.open("rb") as stream:
         reader = make_reader(stream, validate_crcs=True)
-        read_back = [
+        summary = reader.get_summary()
+        assert summary is not None
+        assert {channel.topic for channel in summary.channels.values()} == set(channels)
+        assert {schema.name for schema in summary.schemas.values()} == {
+            "camera_schema",
+            "state_schema",
+        }
+        assert [
             (channel.topic, message.log_time, message.publish_time, message.data)
             for _, channel, message in reader.iter_messages(log_time_order=True)
-        ]
-        summary = reader.get_summary()
+        ] == expected
 
-    assert len(read_back) == len(episode.expected_messages)
-    # Global log-time order with unique times: read-back must match the
-    # timeline exactly, message data intact.
-    for (topic, log_time, publish_time, data), expected in zip(
-        read_back, episode.expected_messages, strict=True
-    ):
-        assert topic == expected.topic
-        assert log_time == expected.log_time
-        assert publish_time == expected.log_time, "publish_time=None must default to log_time"
-        assert data == expected.data
-
-    assert summary is not None
-    assert {channel.topic for channel in summary.channels.values()} == set(
-        episode.topic_by_channel_id.values()
-    )
-    assert {schema.name for schema in summary.schemas.values()} == {
-        "camera_schema",
-        "state_schema",
-    }
-
-
-def _read_raw_chunks(mcap_path: Path) -> list[Chunk]:
-    with mcap_path.open("rb") as stream:
-        return [
-            record
-            for record in StreamReader(stream, emit_chunks=True).records
-            if isinstance(record, Chunk)
-        ]
-
-
-def test_chunk_purity_and_time_major_order(tmp_path: Path) -> None:
-    """No chunk mixes groups; each group has several chunks in time order."""
-    mcap_path = tmp_path / "episode.mcap"
-    episode = _write_two_group_episode(mcap_path)
-
-    chunk_count_by_group: dict[str, int] = {CAMERA_GROUP: 0, STATE_GROUP: 0}
-    previous_end_time_by_group: dict[str, int] = {}
-    for chunk in _read_raw_chunks(mcap_path):
-        message_channel_ids = [
-            record.channel_id
-            for record in breakup_chunk(chunk, validate_crc=True)
-            if isinstance(record, Message)
-        ]
-        if not message_channel_ids:
-            # Official Rust MCAP may chunk schema/channel definitions separately.
-            continue
-        groups_in_chunk = {
-            episode.group_by_channel_id[channel_id] for channel_id in message_channel_ids
-        }
-        assert len(groups_in_chunk) == 1, f"chunk mixes topic groups: {sorted(groups_in_chunk)}"
-        group = groups_in_chunk.pop()
-        chunk_count_by_group[group] += 1
-
-        previous_end_time = previous_end_time_by_group.get(group)
-        if previous_end_time is not None:
-            assert chunk.message_start_time >= previous_end_time, (
-                f"group {group!r} chunk time ranges must be non-decreasing"
+        # A reader can fall back to a scan if the writer omitted the indexes.
+        assert any(
+            channels["/cam/left"] in chunk.message_index_offsets for chunk in summary.chunk_indexes
+        )
+        selected = [
+            (channel.topic, message.log_time, message.data)
+            for _, channel, message in reader.iter_messages(
+                topics=["/cam/left"], starting_at=61, ending_before=151
             )
-        previous_end_time_by_group[group] = chunk.message_end_time
-
-    assert chunk_count_by_group[CAMERA_GROUP] >= 2
-    assert chunk_count_by_group[STATE_GROUP] >= 2
+        ]
+        assert selected
+        assert selected == [
+            (topic, timestamp, data)
+            for topic, timestamp, _, data in expected
+            if topic == "/cam/left" and timestamp in (61, 91, 121)
+        ]
+    _assert_grouped_chunks(path, group_by_channel, wire_encoding)
 
 
 def test_metadata_and_attachment_round_trip(tmp_path: Path) -> None:
     mcap_path = tmp_path / "episode.mcap"
-    episode_metadata = {"task": "fold_towel", "operator": "op-7", "success": "true"}
+    episode_metadata = {"operator": "op-7", "success": "true"}
     attachment_data = b'{"camera_matrix": [1, 0, 0]}'
 
     with GroupedMcapWriter(mcap_path) as writer:
@@ -220,6 +125,7 @@ def test_metadata_and_attachment_round_trip(tmp_path: Path) -> None:
         channel_id = writer.register_channel("/state/joint", "json", schema_id, group=STATE_GROUP)
         writer.write_message(channel_id, 10, b"\x01")
         writer.add_metadata("episode/v1", episode_metadata)
+        writer.write_message(channel_id, 20, b"\x02")
         writer.add_attachment(
             "calibration.json",
             "application/json",
@@ -234,16 +140,24 @@ def test_metadata_and_attachment_round_trip(tmp_path: Path) -> None:
         attachments = list(reader.iter_attachments())
         summary = reader.get_summary()
 
-    assert len(metadata_records) == 1
-    assert metadata_records[0].name == "episode/v1"
-    assert metadata_records[0].metadata == episode_metadata
+    # Indexed reads hide whether each record flushed the messages preceding it.
+    with mcap_path.open("rb") as stream:
+        assert [
+            type(record)
+            for record in StreamReader(stream, validate_crcs=True).records
+            if isinstance(record, Message | Metadata | Attachment)
+        ] == [Message, Metadata, Message, Attachment]
 
-    assert len(attachments) == 1
-    assert attachments[0].name == "calibration.json"
-    assert attachments[0].media_type == "application/json"
-    assert attachments[0].data == attachment_data
-    assert attachments[0].log_time == 5
-    assert attachments[0].create_time == 3
+    assert metadata_records == [Metadata("episode/v1", episode_metadata)]
+    assert attachments == [
+        Attachment(
+            create_time=3,
+            log_time=5,
+            name="calibration.json",
+            media_type="application/json",
+            data=attachment_data,
+        )
+    ]
 
     assert summary is not None
     assert summary.statistics is not None
@@ -294,29 +208,6 @@ def test_log_time_zero_and_explicit_publish_time_and_sequence() -> None:
     assert summary.statistics is not None
     assert summary.statistics.message_start_time == 0
     assert summary.statistics.message_end_time == 10
-
-
-def test_indexed_read_returns_only_the_requested_topic_and_time_range(tmp_path: Path) -> None:
-    path = tmp_path / "episode.mcap"
-    episode = _write_two_group_episode(path)
-    sample = episode.expected_messages[len(episode.expected_messages) // 2]
-    start_time, end_time = sample.log_time, sample.log_time + 2_000_000
-    expected = [
-        (message.log_time, message.data)
-        for message in episode.expected_messages
-        if message.topic == sample.topic and start_time <= message.log_time < end_time
-    ]
-
-    with path.open("rb") as stream:
-        selected = [
-            (message.log_time, message.data)
-            for _, _, message in make_reader(stream, validate_crcs=True).iter_messages(
-                topics=[sample.topic], starting_at=start_time, ending_before=end_time
-            )
-        ]
-
-    assert expected
-    assert selected == expected
 
 
 def test_write_to_unknown_channel_id_raises() -> None:
@@ -420,74 +311,33 @@ def test_failed_metadata_write_cannot_finalize_a_partial_record() -> None:
     assert not stream.getvalue().endswith(b"MCAP0\r\n")
 
 
-class TestPerGroupChunkTargets:
-    """Each group honors its own chunk target, including fallback targets."""
+def test_each_group_splits_at_its_own_or_default_chunk_target() -> None:
+    stream = BytesIO()
+    targets = {CAMERA_GROUP: 128 * 1024, STATE_GROUP: 512 * 1024}
+    # Including record headers, one, two and four writes exceed 128 KiB, 512 KiB and 1 MiB.
+    payload = bytes(256 * 1024)
+    with GroupedMcapWriter(stream, chunk_size=targets) as writer:
+        channels = [
+            writer.register_channel(
+                f"/{group}", "binary", NO_SCHEMA_ID, group=group, metadata={"group": group}
+            )
+            for group in (*targets, "other")
+        ]
+        for timestamp in range(7):
+            for channel in channels:
+                writer.write_message(channel, timestamp, payload)
 
-    @staticmethod
-    def _chunks_per_group(written: bytes) -> dict[str, int]:
-        """How many chunks each group's stream was split into."""
-        stream = BytesIO(written)
-        summary = make_reader(stream).get_summary()
-        assert summary is not None
-        group_by_channel_id = {
-            channel_id: channel.metadata["group"]
-            for channel_id, channel in summary.channels.items()
-        }
-        counts: dict[str, int] = {}
-        for chunk_index in summary.chunk_indexes:
-            groups = {
-                group_by_channel_id[channel_id] for channel_id in chunk_index.message_index_offsets
-            }
-            if not groups:
-                continue
-            assert len(groups) == 1, "chunk purity is the invariant every group relies on"
-            group = groups.pop()
-            counts[group] = counts.get(group, 0) + 1
-        return counts
+    stream.seek(0)
+    summary = make_reader(stream).get_summary()
+    assert summary is not None
+    chunks_by_group: Counter[str] = Counter()
+    for chunk in summary.chunk_indexes:
+        if chunk.message_index_offsets:
+            # Each group has one channel. Definitions-only chunks have no message indexes.
+            (channel_id,) = chunk.message_index_offsets
+            chunks_by_group[summary.channels[channel_id].metadata["group"]] += 1
 
-    @staticmethod
-    def _write(chunk_size: int | dict[str, int]) -> bytes:
-        stream = BytesIO()
-        with GroupedMcapWriter(stream, chunk_size=chunk_size) as writer:
-            schema_id = writer.register_schema("s", "jsonschema", b"{}")
-            channel_id_by_group: dict[str, ChannelId] = {}
-            for topic, group in (("/cam/left", CAMERA_GROUP), ("/state/joint", STATE_GROUP)):
-                channel_id_by_group[group] = writer.register_channel(
-                    topic, "protobuf", schema_id, group=group, metadata={"group": group}
-                )
-            for index in range(200):
-                writer.write_message(
-                    channel_id_by_group[CAMERA_GROUP],
-                    index * 1000,
-                    _camera_payload("/cam/left", index),
-                )
-                writer.write_message(
-                    channel_id_by_group[STATE_GROUP],
-                    index * 1000 + 1,
-                    _state_payload("/state/joint", index),
-                )
-        return stream.getvalue()
-
-    def test_each_group_is_split_at_its_own_target(self) -> None:
-        """The cameras target is 8x the state target over a camera stream ~16x
-        the state stream, so the two must NOT come out with the same shape."""
-        per_group = self._chunks_per_group(
-            self._write({CAMERA_GROUP: 256 * 1024, STATE_GROUP: 32 * 1024})
-        )
-
-        assert per_group[CAMERA_GROUP] > 1
-        assert per_group[STATE_GROUP] > 1
-        # ~600 KB of camera bytes at 256 KB against ~36 KB of state at 32 KB.
-        assert per_group[CAMERA_GROUP] != per_group[STATE_GROUP]
-
-    def test_a_group_the_mapping_omits_falls_back_to_the_default(self) -> None:
-        """`chunk_size` names the groups it has an opinion about; the rest keep
-        DEFAULT_CHUNK_SIZE_BYTES rather than becoming unbounded."""
-        omitted = self._chunks_per_group(self._write({CAMERA_GROUP: 32 * 1024}))
-        pinned = self._chunks_per_group(self._write(DEFAULT_CHUNK_SIZE_BYTES))
-
-        assert omitted[STATE_GROUP] == pinned[STATE_GROUP]
-        assert omitted[CAMERA_GROUP] > pinned[CAMERA_GROUP]
+    assert chunks_by_group == {CAMERA_GROUP: 7, STATE_GROUP: 4, "other": 2}
 
 
 @pytest.mark.parametrize("previous_contents", [None, b"previous recording"])
