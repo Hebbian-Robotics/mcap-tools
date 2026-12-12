@@ -10,11 +10,16 @@ keywords = ["mcap", "robotics", "ros2", "foxglove", "video"]
 categories = ["encoding", "multimedia::video"]
 readme = "README.md"
 
+[features]
+default = ["messages", "lz4"]
+messages = ["dep:prost", "dep:prost-types", "dep:thiserror"]
+lz4 = ["mcap/lz4"]
+
 [dependencies]
-mcap = "=0.26.0"
-prost = "0.14"
-prost-types = "0.14"
-thiserror = "2"
+mcap = { version = "=0.26.0", default-features = false, features = ["zstd"] }
+prost = { version = "0.14", optional = true }
+prost-types = { version = "0.14", optional = true }
+thiserror = { version = "2", optional = true }
 
 [lints]
 workspace = true
