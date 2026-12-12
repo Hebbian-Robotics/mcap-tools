@@ -18,5 +18,10 @@ for usage and source, the `hebbian-mcap` Python package on
 Python and Rust share this writer implementation; the Rust crate does not
 require the Python video-export dependencies.
 
+The default Cargo features are `messages` for the standard message codecs and
+`lz4` for LZ4 compression in the re-exported `mcap` API. For a writer-only
+dependency, set `default-features = false`. Zstd and uncompressed output remain
+available. Enable `messages` or `lz4` individually if you need those capabilities.
+
 Maintained by Hebbian Robotics under Apache-2.0. This is an independent project,
 not an official Foxglove product.

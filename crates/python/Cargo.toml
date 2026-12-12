@@ -13,7 +13,7 @@ name = "_native"
 crate-type = ["cdylib"]
 
 [dependencies]
-hebbian-mcap = { path = "../mcap-tools" }
+hebbian-mcap = { path = "../mcap-tools", default-features = false, features = ["messages"] }
 pyo3 = { version = "0.30", features = ["abi3-py311"] }
 
 [lints]
