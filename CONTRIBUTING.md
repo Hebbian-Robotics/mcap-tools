@@ -1,6 +1,6 @@
 # Contributing
 
-Install Rust 1.95+ and uv, then run `uv sync`. Python 3.12 is the minimum;
+Install Rust 1.98+ and uv, then run `uv sync`. Python 3.12 is the minimum;
 the extension uses Maturin and PyO3 ABI3 wheels. After Rust changes, rebuild the
 local extension with `uv run maturin develop`.
 

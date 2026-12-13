@@ -6,7 +6,7 @@ default-members = ["crates/mcap-tools"]
 [workspace.package]
 version = "0.1.3"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.98"
 license = "Apache-2.0"
 repository = "https://github.com/Hebbian-Robotics/mcap-tools"
 
