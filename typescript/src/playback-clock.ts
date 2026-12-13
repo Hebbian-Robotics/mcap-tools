@@ -76,6 +76,7 @@ export class RecordingClock {
   play(): void {
     if (this.frame === null) return;
     if (this.currentTime >= this.endTime) this.currentTime = this.startTime;
+    if (!this.playing) this.lastFrameAt = null;
     this.playing = true;
   }
 
@@ -90,6 +91,7 @@ export class RecordingClock {
 
   seek(time: number): void {
     if (this.frame === null) return;
+    this.lastFrameAt = null;
     this.currentTime = Math.min(this.endTime, Math.max(this.startTime, time));
     this.syncClips(this.playbackMode());
     this.notify();

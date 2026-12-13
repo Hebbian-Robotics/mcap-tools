@@ -49,6 +49,37 @@ function cameraClip(readyState: number): SyncedClip & { failed: boolean } {
   };
 }
 
+test("resuming after a long frame gap does not count paused time", () => {
+  const frames = animationFrames();
+  const clock = new RecordingClock(0, 10, []);
+  clock.play();
+  frames.tick(0);
+  frames.tick(1000);
+  clock.pause();
+  frames.tick(2000);
+  clock.play();
+  frames.tick(32000);
+  expect(clock.currentTime).toBe(1);
+  expect(clock.playing).toBe(true);
+  clock.play();
+  frames.tick(33000);
+  expect(clock.currentTime).toBe(2);
+  clock.destroy();
+});
+
+test("a seek during playback discards elapsed time before the seek", () => {
+  const frames = animationFrames();
+  const clock = new RecordingClock(0, 10, []);
+  clock.play();
+  frames.tick(0);
+  clock.seek(4);
+  frames.tick(5000);
+  expect(clock.currentTime).toBe(4);
+  frames.tick(5500);
+  expect(clock.currentTime).toBe(4.5);
+  clock.destroy();
+});
+
 test("a failed active clip does not hold other cameras or the recording clock", () => {
   const frames = animationFrames();
   const failedClip = cameraClip(0);
