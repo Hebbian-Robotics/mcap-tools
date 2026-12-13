@@ -82,7 +82,7 @@ division-by-zero = "error"
 deprecated = "error"
 unused-ignore-comment = "error"
 invalid-ignore-comment = "error"
-ignore-comment-unknown-rule = "error"
+unknown-rule-in-ignore-comment = "error"
 possibly-unresolved-reference = "error"
 
 [tool.importlinter]

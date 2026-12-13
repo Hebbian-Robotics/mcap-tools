@@ -33,17 +33,17 @@
   },
   "dependencies": {
     "@mcap/core": "^2.4.0",
-    "ky": "2.2.0",
-    "lru-cache": "11.5.4",
-    "mediabunny": "^1.65.2"
+    "ky": "2.3.0",
+    "lru-cache": "11.6.0",
+    "mediabunny": "^1.66.6"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.6",
-    "@types/node": "^26.6.6",
+    "@biomejs/biome": "2.6.10",
+    "@types/node": "^26.6.12",
     "fzstd": "^0.1.1",
-    "knip": "^6.45.0",
-    "tsrs": "0.25.0-ts7.1.0-beta",
-    "vitest": "^5.1.0"
+    "knip": "^6.55.0",
+    "tsrs": "7.1.0-rc.3",
+    "vitest": "^5.1.2"
   },
-  "packageManager": "pnpm@12.16.1"
+  "packageManager": "pnpm@12.29.0"
 }

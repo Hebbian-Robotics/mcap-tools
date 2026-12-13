@@ -17,7 +17,7 @@ uv add 'hebbian-mcap==0.1.3'
 
 Prebuilt CPython 3.11+ wheels support Linux (glibc 2.17+, x86_64/aarch64),
 macOS (x86_64/aarch64) and Windows (x86_64), without a Rust installation.
-Source builds require Rust 1.92+. The Rust crate is available through a pinned
+Source builds require Rust 1.100.1+. The Rust crate is available through a pinned
 Git dependency and is not published to crates.io; see the
 [Rust crate guide](https://github.com/Hebbian-Robotics/mcap-tools/blob/main/crates/mcap-tools/README.md).
 
