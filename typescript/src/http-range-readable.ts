@@ -96,7 +96,6 @@ export function httpRangeReadable(url: string): IReadable {
     ignoreFetchAbort: true,
     async fetchMethod(start) {
       const length = await size();
-      // biome-ignore lint/complexity/useMathMinMax: Math.min cannot represent bigint file offsets.
       const end = start + PAGE_BYTES < length ? start + PAGE_BYTES : length;
       return remoteRead(() => readRange(url, start, end, length));
     },

@@ -1,14 +1,14 @@
 # Contributing
 
-Install Rust 1.92+ and uv, then run `uv sync`. Python 3.11 remains the minimum;
+Install Rust 1.98+ and uv, then run `uv sync`. Python 3.12 is the minimum;
 the extension uses Maturin and PyO3 ABI3 wheels. After Rust changes, rebuild the
 local extension with `uv run maturin develop`.
 
 ## Validate changes
 
 ```sh
-cargo install cargo-machete --version 0.9.2 --locked
-cargo install cargo-deny --version 0.20.2 --locked
+cargo install cargo-machete --version 0.10.1 --locked
+cargo install cargo-deny --version 0.22.3 --locked
 cargo machete --with-metadata --skip-target-dir
 cargo deny --manifest-path crates/mcap-tools/Cargo.toml --config crates/mcap-tools/deny.toml --all-features --exclude-dev --locked check bans
 cargo fmt
@@ -28,7 +28,7 @@ file format. Keep the package independent of its consumers.
 
 ## Browser library
 
-Use Node 24 and the pnpm version pinned in `package.json`. Run `pnpm install`,
+Use Node 26 and the pnpm version pinned in `package.json`. Run `pnpm install`,
 then `pnpm format && pnpm check`. The TypeScript library ships source modules for
 bundlers; `pnpm pack` checks the package contents. Keep browser utilities free
 of consumer-specific topics, schemas and UI dependencies.
@@ -42,8 +42,8 @@ platform coverage.
 Review Rust candidates with `cargo upgrade --dry-run --incompatible --pinned`.
 Use `cargo update` and `uv lock --upgrade` to refresh resolutions, then validate
 and review lockfile changes. Python resolution retains a three-day release-age
-guard. Lower bounds for video extras preserve Python 3.11 compatibility; newer
-compatible releases are selected for other Python versions.
+guard. Video dependency lower bounds track the versions tested on the
+minimum supported Python release.
 
 Keep unwinding enabled for the PyO3 boundary. Linker and sccache settings stay
 machine-local so portable wheel builds do not require a particular linker.
@@ -51,8 +51,8 @@ machine-local so portable wheel builds do not require a particular linker.
 ## CI scope and caching
 
 Documentation-only changes run local link checks. For native changes, CI builds
-one ABI3 wheel on each of Linux, macOS, and Windows using Python 3.11. Each job
-installs its wheel into separate Python 3.11 and 3.14 environments for the full
+one ABI3 wheel on each of Linux, macOS, and Windows using Python 3.12. Each job
+installs its wheel into separate Python 3.12 and 3.15 environments for the full
 Python suite and smoke-tests the base install on both versions. Rust formatting,
 Clippy, dependency checks, and Python static checks run once on Linux. Rust
 tests run on each OS.

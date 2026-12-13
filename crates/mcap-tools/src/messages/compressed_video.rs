@@ -452,7 +452,7 @@ mod tests {
             b"string format\nfloat64[] data\n",
         )
         .unwrap_err();
-        assert!(matches!(error, MessageError::Schema(_)));
+        std::assert_matches!(error, MessageError::Schema(_));
         assert!(matches!(
             CompressedVideoCodec::for_channel(
                 "json",
