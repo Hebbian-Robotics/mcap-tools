@@ -1,6 +1,6 @@
 # Contributing
 
-Install Rust 1.100.1+ and uv, then run `uv sync`. Python 3.11 remains the minimum;
+Install Rust 1.100.1+ and uv, then run `uv sync`. Python 3.12 is the minimum;
 the extension uses Maturin and PyO3 ABI3 wheels. After Rust changes, rebuild the
 local extension with `uv run maturin develop`.
 
@@ -42,8 +42,8 @@ platform coverage.
 Review Rust candidates with `cargo upgrade --dry-run --incompatible --pinned`.
 Use `cargo update` and `uv lock --upgrade` to refresh resolutions, then validate
 and review lockfile changes. Python resolution retains a three-day release-age
-guard. Lower bounds for video extras preserve Python 3.11 compatibility; newer
-compatible releases are selected for other Python versions.
+guard. Video dependency lower bounds track the versions tested on the
+minimum supported Python release.
 
 Keep unwinding enabled for the PyO3 boundary. Linker and sccache settings stay
 machine-local so portable wheel builds do not require a particular linker.
@@ -51,8 +51,8 @@ machine-local so portable wheel builds do not require a particular linker.
 ## CI scope and caching
 
 Documentation-only changes run local link checks. For native changes, CI builds
-one ABI3 wheel on each of Linux, macOS, and Windows using Python 3.11. Each job
-installs its wheel into separate Python 3.11 and 3.15 environments for the full
+one ABI3 wheel on each of Linux, macOS, and Windows using Python 3.12. Each job
+installs its wheel into separate Python 3.12 and 3.15 environments for the full
 Python suite and smoke-tests the base install on both versions. Rust formatting,
 Clippy, dependency checks, and Python static checks run once on Linux. Rust
 tests run on each OS.

@@ -1,6 +1,6 @@
 # Publish Python releases
 
-The `publish.yml` workflow builds ABI3 wheels for CPython 3.11+: Linux
+The `publish.yml` workflow builds ABI3 wheels for CPython 3.12+: Linux
 (glibc 2.17+, x86_64/aarch64), macOS (x86_64/aarch64) and Windows (x86_64).
 The Intel macOS wheel is cross-compiled; native macOS tests run on ARM.
 

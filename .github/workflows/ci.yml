@@ -76,7 +76,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          python-version: '3.11'
+          python-version: '3.12'
           enable-cache: false
       - run: rustup component add clippy rustfmt
       - name: Restore Rust build cache
@@ -123,14 +123,14 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          python-version: '3.11'
+          python-version: '3.12'
           enable-cache: true
-          cache-suffix: python-3.11-3.15
+          cache-suffix: python-3.12-3.15
           save-cache: ${{ github.ref == 'refs/heads/main' }}
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ matrix.os }}-python-3.11
+          key: ${{ matrix.os }}-python-3.12
           env-vars: CARGO CC CFLAGS CXX CMAKE RUST PYO3
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked
@@ -140,13 +140,13 @@ jobs:
           WHEEL_PROFILE: ${{ github.event_name == 'workflow_dispatch' && 'release' || 'dev' }}
         shell: bash
         run: |
-          uv sync --locked --python 3.11 --no-install-project
-          uv run --no-sync maturin build --profile "$WHEEL_PROFILE" --locked --interpreter python --out dist
-      - name: Test the wheel on Python 3.11
+          uv sync --locked --python 3.12 --no-install-project
+          uv run --no-sync --python 3.12 maturin build --profile "$WHEEL_PROFILE" --locked --interpreter python --out dist
+      - name: Test the wheel on Python 3.12
         shell: bash
         run: |
           uv pip install --python .venv --no-deps dist/*.whl
-          uv run --no-sync python -m pytest -q
+          uv run --no-sync --python 3.12 python -m pytest -q
       - name: Test the wheel on Python 3.15
         if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
         env:
@@ -160,7 +160,7 @@ jobs:
         if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
         shell: bash
         run: |
-          for python_version in 3.11 3.15; do
+          for python_version in 3.12 3.15; do
             smoke_environment="$RUNNER_TEMP/mcap-smoke-$python_version"
             uv venv --python "$python_version" "$smoke_environment"
             uv pip install --python "$smoke_environment" --only-binary :all: dist/*.whl
@@ -169,10 +169,10 @@ jobs:
       - name: Python static checks
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' && steps.wheel.outcome == 'success' }}
         run: |
-          uv run --no-sync ruff check
-          uv run --no-sync ruff format --check
-          uv run --no-sync ty check
-          uv run --no-sync lint-imports
+          uv run --no-sync --python 3.12 ruff check
+          uv run --no-sync --python 3.12 ruff format --check
+          uv run --no-sync --python 3.12 ty check
+          uv run --no-sync --python 3.12 lint-imports
 
   browser:
     needs: changes
