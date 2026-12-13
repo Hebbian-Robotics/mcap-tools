@@ -27,6 +27,16 @@ Cross-origin servers must allow the requests and expose Content-Length and
 Content-Range through CORS. Supply decompression handlers to the MCAP reader
 for compressed files.
 
+Use one reader per immutable file and share it across timeline and video
+reads. It fetches nearby data in 4 MiB ranges, shares in-flight requests and
+keeps the 32 most recently used ranges in memory. Larger individual reads
+bypass this cache. Returned bytes are safe to modify.
+
+The reader retries transient HTTP failures up to twice. If a request still
+fails or the server returns an invalid range, it throws `RemoteFileError`.
+Allow the user to retry. A failed download is insufficient evidence that the
+recording lacks an index.
+
 `compressedVideoData` extracts the data field from a
 [Foxglove CompressedVideo](https://docs.foxglove.dev/docs/visualization/message-schemas/compressed-video)
 protobuf message. `remuxToMp4(packets, width, height)` packages ordered Annex B
