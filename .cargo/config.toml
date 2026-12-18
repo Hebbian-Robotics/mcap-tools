@@ -1,0 +1,3 @@
+[env]
+# Normalize build paths for optional sccache reuse across checkouts.
+SCCACHE_BASEDIRS = { value = "target", relative = true }
