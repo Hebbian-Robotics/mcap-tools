@@ -339,42 +339,54 @@ impl<W: Write + Seek> Drop for GroupedWriter<W> {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "Unexpected writer or reader errors fail the test"
+)]
 mod tests {
     use super::*;
+    use mcap::{
+        read::{ChunkFlattener, Options},
+        records::Record,
+    };
+    use std::io::Cursor;
 
     #[test]
-    #[allow(clippy::unwrap_used, reason = "Unexpected writer errors fail the test")]
     fn a_write_flushes_expired_chunks_from_other_groups() {
-        let maximum_age = Duration::from_secs(1);
-        let mut buffers = ChunkBuffers::new(1024, BTreeMap::new(), Some(maximum_age)).unwrap();
-        buffers.register_channel(1, "camera");
-        buffers.register_channel(2, "telemetry");
-        let opened_at = Instant::now();
-        let camera_header = MessageHeader {
-            channel_id: 1,
+        let maximum_age = Duration::from_millis(20);
+        let mut output = Cursor::new(Vec::new());
+        let options = WriterOptions {
+            max_chunk_age: Some(maximum_age),
+            ..WriterOptions::default()
+        };
+        let mut writer = GroupedWriter::new(&mut output, options).unwrap();
+        let [camera, telemetry] = ["camera", "telemetry"].map(|group| {
+            writer
+                .add_channel(0, group, "binary", &BTreeMap::new(), group)
+                .unwrap()
+        });
+        let header = |channel_id| MessageHeader {
+            channel_id,
             sequence: 0,
             log_time: 0,
             publish_time: 0,
         };
-        let telemetry_header = MessageHeader {
-            channel_id: 2,
-            ..camera_header
-        };
-        assert_eq!(
-            buffers
-                .push(camera_header, b"frame", opened_at)
+        writer.write_message(header(camera), b"frame").unwrap();
+        std::thread::sleep(maximum_age);
+        writer.write_message(header(telemetry), b"pose").unwrap();
+        // Dropping abandons buffered messages, so the output holds only what age flushed.
+        drop(writer);
+
+        let messages: Vec<_> =
+            ChunkFlattener::new_with_options(output.get_ref(), Options::IgnoreEndMagic.into())
                 .unwrap()
-                .count(),
-            0
-        );
-
-        let ready: Vec<_> = buffers
-            .push(telemetry_header, b"pose", opened_at + maximum_age)
-            .unwrap()
-            .flat_map(|chunk| chunk.messages)
-            .map(|message| (message.header.channel_id, message.data))
-            .collect();
-
-        assert_eq!(ready, [(1, b"frame".to_vec())]);
+                .filter_map(|record| match record.unwrap() {
+                    Record::Message { header, data } => {
+                        Some((header.channel_id, data.into_owned()))
+                    }
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(messages, [(camera, b"frame".to_vec())]);
     }
 }

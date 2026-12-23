@@ -76,14 +76,15 @@ mod tests {
 
     #[test]
     fn layout_follows_cdr_alignment() {
-        let bytes = encode(3_000_000_007, "x", &["a".to_owned()], &[1.0], &[], &[2.0]).unwrap();
+        let names = ["elbow".to_owned()];
+        let bytes = encode(3_000_000_007, "x", &names, &[1.0], &[], &[2.0]).unwrap();
         let mut expected = vec![0, 1, 0, 0]; // little-endian CDR
         expected.extend_from_slice(&3_i32.to_le_bytes()); // stamp.sec
         expected.extend_from_slice(&7_u32.to_le_bytes()); // stamp.nanosec
         expected.extend_from_slice(&[2, 0, 0, 0, b'x', 0, 0, 0]); // frame_id, padded to 4
         expected.extend_from_slice(&[1, 0, 0, 0]); // one name
-        expected.extend_from_slice(&[2, 0, 0, 0, b'a', 0, 0, 0]); // "a", padded to 4
-        expected.extend_from_slice(&[1, 0, 0, 0]); // one position, already 8-aligned after it
+        expected.extend_from_slice(b"\x06\0\0\0elbow\0\0\0"); // name, padded to 4
+        expected.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]); // one position, padded to 8
         expected.extend_from_slice(&1.0_f64.to_le_bytes());
         expected.extend_from_slice(&[0, 0, 0, 0]); // no velocity
         expected.extend_from_slice(&[1, 0, 0, 0]); // one effort, already 8-aligned after it
