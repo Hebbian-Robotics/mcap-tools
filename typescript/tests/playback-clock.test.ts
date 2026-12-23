@@ -191,3 +191,57 @@ test("skimming advances past crossed loading clips without buffering", () => {
   expect(clock.buffering).toBe(false);
   expect(loading.video.paused).toBe(true);
 });
+
+test("skimming seeks a paused clip to the clock after its last seek finishes", () => {
+  const frames = animationFrames();
+  const clip = cameraClip(4);
+  const clock = new RecordingClock(0, 10, [clip]);
+  clock.playbackRate = 8;
+  clock.play();
+  frames.tick(0);
+  frames.tick(250);
+  expect(clip.video.currentTime).toBe(2);
+  expect(clip.video.paused).toBe(true);
+
+  Object.defineProperty(clip.video, "seeking", { value: true, writable: true });
+  frames.tick(500);
+  expect(clock.currentTime).toBe(4);
+  expect(clip.video.currentTime).toBe(2);
+  Object.defineProperty(clip.video, "seeking", { value: false });
+  frames.tick(625);
+  expect(clip.video.currentTime).toBe(5);
+});
+
+test("continuous playback applies the clock rate to its clips", () => {
+  const frames = animationFrames();
+  const clip = cameraClip(4);
+  const clock = new RecordingClock(0, 10, [clip]);
+  clock.playbackRate = 2;
+  clock.play();
+  frames.tick(0);
+  expect(clip.video.playbackRate).toBe(2);
+  expect(clip.video.paused).toBe(false);
+});
+
+test("seeks stay within the recording", () => {
+  animationFrames();
+  const clock = new RecordingClock(5, 10, []);
+  clock.seek(12);
+  expect(clock.currentTime).toBe(10);
+  clock.seek(1);
+  expect(clock.currentTime).toBe(5);
+});
+
+test("playback stops at the end and restarts from the beginning", () => {
+  const frames = animationFrames();
+  const clock = new RecordingClock(5, 6, []);
+  clock.play();
+  frames.tick(0);
+  frames.tick(3000);
+  expect(clock.currentTime).toBe(6);
+  expect(clock.playing).toBe(false);
+
+  clock.play();
+  expect(clock.currentTime).toBe(5);
+  expect(clock.playing).toBe(true);
+});

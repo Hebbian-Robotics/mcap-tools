@@ -152,6 +152,22 @@ test("reads across a page boundary are exact and cannot mutate later reads", asy
   );
 });
 
+test("a read larger than a cached page returns every requested byte", async () => {
+  const content = Uint8Array.from(
+    { length: 4 * 1024 * 1024 + 9 },
+    (_, index) => index % 251,
+  );
+  await withRecording(
+    content,
+    () => "partial",
+    async (readable) => {
+      const length = content.length - 4;
+      const bytes = await readable.read(3n, BigInt(length));
+      expect(Buffer.compare(bytes, content.subarray(3, 3 + length))).toBe(0);
+    },
+  );
+});
+
 test("denied reads fail immediately and leave the reader usable after access is restored", async () => {
   await withRecording(
     Buffer.from("recording bytes"),
