@@ -210,6 +210,15 @@ def test_log_time_zero_and_explicit_publish_time_and_sequence() -> None:
     assert summary.statistics.message_end_time == 10
 
 
+def test_custom_library_identifier_is_recorded_in_the_header() -> None:
+    stream = BytesIO()
+    with GroupedMcapWriter(stream, library="example-recorder/2.0"):
+        pass
+
+    stream.seek(0)
+    assert make_reader(stream).get_header().library == "example-recorder/2.0"
+
+
 def test_write_to_unknown_channel_id_raises() -> None:
     with (
         GroupedMcapWriter(BytesIO()) as writer,
@@ -356,6 +365,21 @@ def test_aborting_a_path_write_leaves_the_destination_as_it_was(
 
     assert (path.read_bytes() if path.exists() else None) == previous_contents
     assert list(tmp_path.iterdir()) == ([] if previous_contents is None else [path])
+
+
+def test_failed_publication_removes_the_temporary_file(tmp_path: Path) -> None:
+    # A file cannot replace a directory, so only the final rename fails.
+    destination = tmp_path / "capture.mcap"
+    destination.mkdir()
+    writer = GroupedMcapWriter(destination)
+
+    with pytest.raises(OSError, match="capture"):
+        writer.finish()
+    with pytest.raises(RuntimeError, match="writer is failed"):
+        writer.finish()
+
+    assert list(tmp_path.iterdir()) == [destination]
+    assert list(destination.iterdir()) == []
 
 
 def test_relative_output_path_stays_in_the_original_directory(

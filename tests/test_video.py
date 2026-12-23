@@ -2,13 +2,19 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
+import sys
+import zlib
+from collections.abc import Callable
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 
 import av
+import lz4.frame
 import numpy as np
 import pytest
+import zstandard
 from av.video.codeccontext import VideoCodecContext
 from hebbian_mcap import (
     COMPRESSED_VIDEO_SCHEMA,
@@ -17,7 +23,9 @@ from hebbian_mcap import (
     encode_compressed_video,
 )
 from hebbian_mcap.video import CameraExportLimits, McapMediaError, export_mcap_camera
+from mcap.data_stream import RecordBuilder
 from mcap.reader import make_reader
+from mcap.records import Channel, Chunk, ChunkIndex, DataEnd, Footer, Header, Message, Schema
 from mcap.writer import CompressionType, IndexType, Writer
 
 CAMERA_START_NS = 1_700_000_000_000_000_000
@@ -30,7 +38,7 @@ SOURCE_DURATION_MILLIS = 6001
 LIMITS = CameraExportLimits(maximum_frame_pixels=256, maximum_frames_per_second=60)
 
 
-def _h264_packets(width: int = 16) -> list[bytes]:
+def _h264_packets(width: int = 16, b_frames: int = 0) -> list[bytes]:
     encoder = av.CodecContext.create("libx264", "w")
     encoder.width = encoder.height = width
     encoder.pix_fmt = "yuv420p"
@@ -39,7 +47,10 @@ def _h264_packets(width: int = 16) -> list[bytes]:
     encoder.options = {
         "preset": "ultrafast",
         "tune": "zerolatency",
-        "x264-params": "keyint=2:min-keyint=2:scenecut=0:repeat-headers=1:aud=1:bframes=0",
+        "x264-params": (
+            f"keyint={2 + b_frames}:min-keyint=2:scenecut=0:repeat-headers=1:aud=1"
+            f":bframes={b_frames}:b-adapt=0"
+        ),
     }
     packets = []
     for index in range(len(FRAME_TIMES_NS)):
@@ -78,6 +89,44 @@ def _write_h264_mcap(
                 message = encode_compressed_video(timestamp, "", packet, "h264")
                 writer.add_message(channel, timestamp, message, timestamp)
         writer.finish()
+
+
+def _raw_image(value: int = 0, width: int = 16) -> dict[str, object]:
+    return {
+        "width": width,
+        "height": 16,
+        "step": width * 3,
+        "encoding": "rgb8",
+        "data": [value] * (width * 16 * 3),
+    }
+
+
+def _write_image_mcap(
+    path: Path,
+    messages: list[tuple[int, dict[str, object]]],
+    *,
+    schema_name: str = "foxglove.RawImage",
+    chunk_size: int = 1024 * 1024,
+    compression: CompressionType = CompressionType.ZSTD,
+) -> None:
+    with path.open("wb") as output:
+        writer = Writer(output, chunk_size=chunk_size, compression=compression)
+        writer.start()
+        schema = writer.register_schema(schema_name, "jsonschema", b"{}")
+        channel = writer.register_channel("/rgb", "json", schema)
+        for offset, payload in messages:
+            timestamp = CAMERA_START_NS + offset
+            writer.add_message(channel, timestamp, json.dumps(payload).encode(), timestamp)
+        writer.finish()
+
+
+def _encode_image(codec_name: str, width: int) -> bytes:
+    encoder = av.CodecContext.create(codec_name, "w")
+    assert isinstance(encoder, VideoCodecContext)
+    encoder.width = encoder.height = width
+    encoder.pix_fmt = "yuvj420p" if codec_name == "mjpeg" else "rgb24"
+    frame = av.VideoFrame.from_ndarray(np.zeros((width, width, 3), dtype=np.uint8))
+    return bytes(encoder.encode(frame.reformat(format=encoder.pix_fmt))[0])
 
 
 def _read_timed_frames(path: Path) -> list[av.VideoFrame]:
@@ -162,20 +211,21 @@ def test_mcap_rejects_a_camera_resolution_change(
     assert not destination.exists()
 
 
-@pytest.mark.parametrize("image_format", ["rgb8", "png", "jpeg"])
+@pytest.mark.parametrize("image_format", ["rgb8", "bgr8", "png", "jpeg"])
 def test_selected_image_camera_respects_pixel_limits_and_preserves_timing(
     tmp_path: Path, image_format: str
 ) -> None:
     source = tmp_path / "images.mcap"
     pixels = np.arange(16 * 16 * 3, dtype=np.uint8).reshape(16, 16, 3)
-    if image_format == "rgb8":
+    if image_format in ("rgb8", "bgr8"):
+        stored_pixels = pixels if image_format == "rgb8" else pixels[..., ::-1]
         schema_name = "foxglove.RawImage"
         payload = {
             "width": 16,
             "height": 16,
             "step": 48,
-            "encoding": "rgb8",
-            "data": list(pixels.tobytes()),
+            "encoding": image_format,
+            "data": list(stored_pixels.tobytes()),
         }
     else:
         schema_name = "foxglove.CompressedImage"
@@ -292,6 +342,227 @@ def test_rejected_mcap_leaves_original_without_publishing_output(
     assert source.read_bytes() == original_bytes
 
 
+def test_h264_with_b_frames_is_rejected(tmp_path: Path) -> None:
+    source = tmp_path / "b-frames.mcap"
+    _write_h264_mcap(source, packets=_h264_packets(b_frames=2))
+    with pytest.raises(McapMediaError, match="without B-frames"):
+        export_mcap_camera(source, tmp_path / "camera.mp4", limits=LIMITS)
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_image_camera_resolution_change_is_rejected(tmp_path: Path) -> None:
+    source = tmp_path / "resized.mcap"
+    _write_image_mcap(source, [(0, _raw_image()), (1_000_000_000, _raw_image(width=8))])
+    with pytest.raises(McapMediaError, match="resolution changed"):
+        export_mcap_camera(source, tmp_path / "camera.mp4", limits=LIMITS)
+    assert list(tmp_path.iterdir()) == [source]
+
+
+@pytest.mark.parametrize(
+    ("image_format", "encoded"),
+    [
+        # Neither header is followed by image data, so decoding would fail differently.
+        pytest.param(
+            "png",
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR" + (9000).to_bytes(4, "big") * 2,
+            id="png",
+        ),
+        pytest.param(
+            "jpeg",
+            b"\xff\xd8\xff\xc0\x00\x0b\x08"
+            + (9000).to_bytes(2, "big") * 2
+            + b"\x01\x01\x11\x00\xff\xd9",
+            id="jpeg",
+        ),
+    ],
+)
+def test_oversized_image_header_is_rejected_before_decoding(
+    tmp_path: Path, image_format: str, encoded: bytes
+) -> None:
+    source = tmp_path / "oversized.mcap"
+    payload: dict[str, object] = {"format": image_format, "data": list(encoded)}
+    _write_image_mcap(
+        source,
+        [(0, payload), (1_000_000_000, payload)],
+        schema_name="foxglove.CompressedImage",
+    )
+    with pytest.raises(McapMediaError, match="frame dimensions 9000x9000 are outside"):
+        export_mcap_camera(source, tmp_path / "camera.mp4", limits=LIMITS)
+
+
+def test_decoder_refuses_a_picture_larger_than_the_checked_header(tmp_path: Path) -> None:
+    # Without the first picture's end marker, FFmpeg decodes the larger second picture
+    # even though the first header is within the limit.
+    encoded = _encode_image("mjpeg", 16).removesuffix(b"\xff\xd9") + _encode_image("mjpeg", 256)
+    decoded = av.CodecContext.create("mjpeg", "r").decode(av.Packet(encoded))
+    assert [(frame.width, frame.height) for frame in decoded] == [(256, 256)]
+
+    source = tmp_path / "hidden-picture.mcap"
+    payload: dict[str, object] = {"format": "jpeg", "data": list(encoded)}
+    _write_image_mcap(
+        source,
+        [(0, payload), (1_000_000_000, payload)],
+        schema_name="foxglove.CompressedImage",
+    )
+    # A dimension error would mean that the larger picture had already been allocated.
+    with pytest.raises(McapMediaError, match="cannot be exported with the requested profile"):
+        export_mcap_camera(source, tmp_path / "camera.mp4", limits=LIMITS)
+
+
+@pytest.mark.parametrize("compression", [CompressionType.ZSTD, CompressionType.LZ4])
+def test_chunk_limit_applies_to_decompressed_bytes(
+    tmp_path: Path, compression: CompressionType
+) -> None:
+    source = tmp_path / "compressed.mcap"
+    _write_image_mcap(
+        source, [(0, _raw_image()), (1_000_000_000, _raw_image())], compression=compression
+    )
+    limits = replace(LIMITS, maximum_chunk_bytes=2000)
+    # The stored chunk must fit, or the record length limit would reject it first.
+    with source.open("rb") as recording:
+        summary = make_reader(recording).get_summary()
+    assert summary is not None
+    (chunk,) = summary.chunk_indexes
+    assert chunk.chunk_length < limits.maximum_chunk_bytes < chunk.uncompressed_size
+
+    with pytest.raises(McapMediaError, match="MCAP chunk exceeds the chunk byte limit"):
+        export_mcap_camera(source, tmp_path / "camera.mp4", limits=limits)
+
+
+def test_overlapping_chunks_share_the_chunk_byte_limit(tmp_path: Path) -> None:
+    source = tmp_path / "overlapping.mcap"
+    second = 1_000_000_000
+    # Two messages fill each chunk. Every chunk ends after all the others begin.
+    offsets = [0, 10 * second, second, 11 * second, 2 * second, 12 * second]
+    _write_image_mcap(source, [(offset, _raw_image()) for offset in offsets], chunk_size=3000)
+    with source.open("rb") as recording:
+        summary = make_reader(recording).get_summary()
+    assert summary is not None
+    chunk_sizes = [chunk.uncompressed_size for chunk in summary.chunk_indexes]
+    assert len(chunk_sizes) == 3
+
+    with pytest.raises(McapMediaError, match="overlapping camera chunks exceed"):
+        export_mcap_camera(
+            source,
+            tmp_path / "camera.mp4",
+            limits=replace(LIMITS, maximum_chunk_bytes=max(chunk_sizes)),
+        )
+
+
+def _write_single_chunk_mcap(
+    path: Path,
+    compression: str,
+    compress: Callable[[bytes], bytes],
+    *,
+    chunk_index_count: int = 1,
+) -> None:
+    """Write a chunk whose stored bytes can disagree with its declared size."""
+    schema = Schema(id=1, name="foxglove.RawImage", encoding="jsonschema", data=b"{}")
+    channel = Channel(id=1, topic="/rgb", message_encoding="json", metadata={}, schema_id=1)
+    messages = RecordBuilder()
+    end_time = CAMERA_START_NS + 1_000_000_000
+    for sequence, timestamp in enumerate((CAMERA_START_NS, end_time)):
+        Message(
+            channel_id=1,
+            log_time=timestamp,
+            publish_time=timestamp,
+            sequence=sequence,
+            data=json.dumps(_raw_image()).encode(),
+        ).write(messages)
+    records = bytes(messages.end())
+    stored = compress(records)
+
+    magic = b"\x89MCAP0\r\n"
+    data_section = RecordBuilder()
+    for record in (Header(profile="", library=""), schema, channel):
+        record.write(data_section)
+    contents = magic + bytes(data_section.end())
+    chunk_offset = len(contents)
+    chunk = RecordBuilder()
+    Chunk(
+        compression=compression,
+        data=stored,
+        message_start_time=CAMERA_START_NS,
+        message_end_time=end_time,
+        uncompressed_crc=zlib.crc32(records),
+        uncompressed_size=len(records),
+    ).write(chunk)
+    chunk_bytes = bytes(chunk.end())
+    data_end = RecordBuilder()
+    DataEnd(data_section_crc=0).write(data_end)
+    contents += chunk_bytes + bytes(data_end.end())
+
+    summary = RecordBuilder()
+    schema.write(summary)
+    channel.write(summary)
+    for _ in range(chunk_index_count):
+        ChunkIndex(
+            chunk_start_offset=chunk_offset,
+            chunk_length=len(chunk_bytes),
+            compression=compression,
+            compressed_size=len(stored),
+            uncompressed_size=len(records),
+            message_start_time=CAMERA_START_NS,
+            message_end_time=end_time,
+            message_index_length=0,
+            message_index_offsets={},
+        ).write(summary)
+    Footer(summary_start=len(contents), summary_offset_start=0, summary_crc=0).write(summary)
+    path.write_bytes(contents + bytes(summary.end()) + magic)
+
+
+@pytest.mark.parametrize(
+    ("compression", "compress", "error_pattern"),
+    [
+        pytest.param(
+            "zstd",
+            lambda records: zstandard.ZstdCompressor().compress(records + bytes(64)),
+            "zstd frame size does not match",
+            id="zstd-declared-size",
+        ),
+        pytest.param(
+            "zstd",
+            lambda records: zstandard.ZstdCompressor(write_content_size=False).compress(
+                records + bytes(64)
+            ),
+            "zstd chunk expands beyond",
+            id="zstd-undeclared-expansion",
+        ),
+        pytest.param(
+            "lz4",
+            lambda records: lz4.frame.compress(records + bytes(64), store_size=True),
+            "lz4 frame size does not match",
+            id="lz4-declared-size",
+        ),
+        pytest.param(
+            "lz4",
+            lambda records: lz4.frame.compress(records + bytes(64), store_size=False),
+            "lz4 chunk is truncated or expands",
+            id="lz4-undeclared-expansion",
+        ),
+    ],
+)
+def test_chunk_that_expands_beyond_its_declared_size_is_rejected(
+    tmp_path: Path, compression: str, compress: Callable[[bytes], bytes], error_pattern: str
+) -> None:
+    source = tmp_path / "expanding.mcap"
+    _write_single_chunk_mcap(source, compression, compress)
+    with pytest.raises(McapMediaError, match=error_pattern):
+        export_mcap_camera(source, tmp_path / "camera.mp4", limits=LIMITS)
+
+
+def test_chunk_listed_twice_in_the_index_is_rejected(tmp_path: Path) -> None:
+    valid_source = tmp_path / "valid.mcap"
+    _write_single_chunk_mcap(valid_source, "", bytes)
+    result = export_mcap_camera(valid_source, tmp_path / "valid.mp4", limits=LIMITS)
+    assert result.duration_millis == 2000
+
+    source = tmp_path / "duplicate-index.mcap"
+    _write_single_chunk_mcap(source, "", bytes, chunk_index_count=2)
+    with pytest.raises(McapMediaError, match="lists a chunk more than once"):
+        export_mcap_camera(source, tmp_path / "camera.mp4", limits=LIMITS)
+
+
 def test_camera_export_preserves_an_existing_destination(tmp_path: Path) -> None:
     source = tmp_path / "source.mcap"
     _write_h264_mcap(source)
@@ -346,9 +617,6 @@ def test_ros2_cdr_video_preserves_log_timing(tmp_path: Path, data_field_type: st
 
 
 def test_cli_exports_the_exact_requested_topic(tmp_path: Path) -> None:
-    import subprocess
-    import sys
-
     source = tmp_path / "two-cameras.mcap"
     _write_h264_mcap(source, TWO_CAMERAS)
     destination = tmp_path / "back.mp4"
@@ -371,6 +639,22 @@ def test_cli_exports_the_exact_requested_topic(tmp_path: Path) -> None:
     assert metadata["camera_topic"] == "/camera/back"
     assert metadata["start_timestamp_ns"] == BACK_CAMERA_START_NS
     assert metadata["duration_millis"] == SOURCE_DURATION_MILLIS
+
+
+def test_cli_reports_a_failed_export(tmp_path: Path) -> None:
+    source = tmp_path / "two-cameras.mcap"
+    _write_h264_mcap(source, TWO_CAMERAS)
+    destination = tmp_path / "camera.mp4"
+    completed = subprocess.run(
+        [sys.executable, "-m", "hebbian_mcap.cli", str(source), str(destination)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 2
+    assert "select exactly one camera topic" in completed.stderr
+    assert completed.stdout == ""
+    assert not destination.exists()
 
 
 def test_exports_a_rust_written_recording_with_separate_telemetry(tmp_path: Path) -> None:
