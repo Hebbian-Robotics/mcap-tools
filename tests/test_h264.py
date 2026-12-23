@@ -84,6 +84,32 @@ def test_split_rejects_streams_without_an_initial_picture_boundary(
         split_annex_b_stream(stream)
 
 
+def test_split_separates_pictures_and_reports_their_decoding_dependencies() -> None:
+    delimiter = b"\x00\x00\x00\x01\x09\xf0"
+    sequence_parameters = b"\x00\x00\x00\x01\x67sps"
+    keyframe = _ANNEX_B_4_BYTE_START_CODE + _IDR_NAL_HEADER + _slice_header_rbsp(0, 2)
+    units = [
+        AccessUnit(
+            data=delimiter + sequence_parameters + b"\x00\x00\x00\x01\x68pps" + keyframe,
+            is_keyframe=True,
+            has_parameter_sets=True,
+        ),
+        AccessUnit(
+            data=delimiter + b"\x00\x00\x01\x41" + _slice_header_rbsp(0, 0),
+            is_keyframe=False,
+            has_parameter_sets=False,
+        ),
+        # Decoding needs both kinds of parameter set, so an SPS alone does not count.
+        AccessUnit(
+            data=delimiter + sequence_parameters + keyframe,
+            is_keyframe=True,
+            has_parameter_sets=False,
+        ),
+    ]
+
+    assert split_annex_b_stream(b"".join(unit.data for unit in units)) == units
+
+
 def test_ensure_aud_repairs_a_multi_slice_keyframe_without_changing_its_bytes() -> None:
     keyframe = b"".join(
         (

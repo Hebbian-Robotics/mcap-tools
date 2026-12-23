@@ -56,8 +56,13 @@ test("remuxing preserves captured frame intervals and picture size", async () =>
     8,
   ]);
   const timestamps: number[] = [];
-  for await (const packet of new EncodedPacketSink(track).packets())
+  const packetTypes: string[] = [];
+  for await (const packet of new EncodedPacketSink(track).packets()) {
     timestamps.push(packet.timestamp);
+    packetTypes.push(packet.type);
+  }
+  // Players seek to key frames, so a mislabeled delta frame breaks seeking.
+  expect(packetTypes).toEqual(["key", "delta", "delta"]);
   expect(timestamps).toHaveLength(3);
   for (const [index, expected] of [0, 0.066667, 0.175111].entries())
     expect(timestamps[index]).toBeCloseTo(expected, 4);
@@ -65,6 +70,20 @@ test("remuxing preserves captured frame intervals and picture size", async () =>
 
 test("an empty clip is refused instead of producing an unusable movie", async () => {
   await expect(remuxToMp4([], 16, 8)).rejects.toThrow("No video packets");
+});
+
+test("remux rejects a first packet with parameter sets but no key frame", async () => {
+  const packets = videoPackets();
+  const [first, second] = packets;
+  if (!first || !second) throw new Error("Fixture needs two video packets");
+  const parameterSets = Uint8Array.of(
+    ...[0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x0a],
+    ...[0, 0, 0, 1, 0x68, 0xce],
+  );
+  first.data = Uint8Array.of(...parameterSets, ...second.data);
+  await expect(remuxToMp4(packets, 16, 8)).rejects.toThrow(
+    "must be a key frame with SPS and PPS",
+  );
 });
 
 test.each([
@@ -83,6 +102,9 @@ test.each([
     "Invalid video message varint",
   ],
   ["field zero", [0, 0], "Invalid video message field"],
+  ["data stored as a varint", [0x18, 1], "Video data field is not bytes"],
+  ["unclosed group", [0x2b], "Truncated video message group"],
+  ["mismatched group end", [0x2b, 0x34], "Mismatched protobuf group"],
 ] as const)(
   "rejects malformed protobuf after valid video data: %s",
   (_, suffix, error) => {
