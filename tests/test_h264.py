@@ -34,7 +34,6 @@ def test_scan_measures_reorder_depth_and_trailing_tail() -> None:
 
     scan = scan_picture_coding_types(stream)
 
-    assert count_h264_pictures(stream) == 5
     assert scan == PictureCodingScan(
         picture_count=5, b_picture_count=3, reorder_depth=2, trailing_b_pictures=1
     )

@@ -21,7 +21,7 @@ from enum import Enum, auto
 from fractions import Fraction
 from pathlib import Path
 from struct import error as StructError
-from typing import Self
+from typing import Literal, Self
 
 import av
 import lz4.frame
@@ -124,6 +124,9 @@ class _CameraKind(Enum):
     H264 = auto()
     COMPRESSED_IMAGE = auto()
     RAW_IMAGE = auto()
+
+
+type _ImageCameraKind = Literal[_CameraKind.COMPRESSED_IMAGE, _CameraKind.RAW_IMAGE]
 
 
 _CAMERA_KIND_BY_SCHEMA = {
@@ -497,7 +500,9 @@ def _png_frame_dimensions(payload: bytes) -> list[tuple[int, int]]:
     return [(int.from_bytes(payload[16:20], "big"), int.from_bytes(payload[20:24], "big"))]
 
 
-def _decode_image(message: object, kind: _CameraKind, limits: CameraExportLimits) -> av.VideoFrame:
+def _decode_image(
+    message: object, kind: _ImageCameraKind, limits: CameraExportLimits
+) -> av.VideoFrame:
     payload = _frame_bytes(message)
     if kind is _CameraKind.COMPRESSED_IMAGE:
         encoding = _field(message, "format")

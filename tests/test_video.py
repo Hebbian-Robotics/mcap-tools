@@ -222,6 +222,7 @@ def _read_timed_frames(path: Path) -> list[av.VideoFrame]:
 def test_export_limits_reject_nonpositive_or_incorrectly_typed_values(
     kwargs: dict[str, object],
 ) -> None:
+    # Static types correctly reject these values; runtime validation is the boundary under test.
     with pytest.raises(ValueError, match="positive"):
         cast(Any, CameraExportLimits)(**kwargs)
 
@@ -370,7 +371,7 @@ def test_selected_image_camera_respects_pixel_limits_and_preserves_timing(
     ids=["ros2-cdr-raw", "protobuf-compressed"],
 )
 def test_binary_encoded_image_camera_exports_with_log_timing(
-    tmp_path: Path, write_mcap: Callable[..., None], compressed: bool, topic: str
+    tmp_path: Path, write_mcap: Callable[[Path], None], compressed: bool, topic: str
 ) -> None:
     source = tmp_path / "image.mcap"
     write_mcap(source)
