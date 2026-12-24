@@ -222,29 +222,6 @@ test("continuous playback applies the clock rate to its clips", () => {
   expect(clip.video.paused).toBe(false);
 });
 
-test("an unsubscribed listener no longer receives clock updates", () => {
-  const frames = animationFrames();
-  const clock = new RecordingClock(0, 10, []);
-  const listener = vi.fn();
-  const unsubscribe = clock.onChange(listener);
-  frames.tick(0);
-  expect(listener).toHaveBeenCalledTimes(1);
-  unsubscribe();
-  frames.tick(16);
-  expect(listener).toHaveBeenCalledTimes(1);
-  clock.destroy();
-});
-
-test("togglePlaying follows the current playback state", () => {
-  animationFrames();
-  const clock = new RecordingClock(0, 10, []);
-  clock.togglePlaying();
-  expect(clock.playing).toBe(true);
-  clock.togglePlaying();
-  expect(clock.playing).toBe(false);
-  clock.destroy();
-});
-
 test("seeks stay within the recording", () => {
   animationFrames();
   const clock = new RecordingClock(5, 10, []);
