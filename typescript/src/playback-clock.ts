@@ -11,7 +11,6 @@ export interface SyncedClip {
   readonly failed: boolean;
   // Shown while the clock is outside the clip.
   setIdle(idle: boolean): void;
-  cacheLocally(): Promise<void>;
 }
 
 // Beyond this drift a playing clip seeks; below it, small rate changes would

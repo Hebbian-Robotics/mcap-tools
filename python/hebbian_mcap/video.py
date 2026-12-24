@@ -725,7 +725,8 @@ def export_mcap_camera(
     Requires at least two frames with distinct rounded times and gaps no larger
     than 2,147.483647 seconds. H.264 without B-frames is remuxed with lossless AUD
     repair. JPEG/PNG and supported 8-bit raw images are encoded as lossless RGB
-    H.264. Metadata includes the selected topic and original first log timestamp.
+    H.264. The returned :class:`PreparedMcapVideo` reports the selected topic and
+    original first log timestamp.
     """
     source_path = source_path.resolve(strict=True)
     if not source_path.is_file() or source_path.stat().st_size == 0:

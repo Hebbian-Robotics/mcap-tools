@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import subprocess
 import sys
@@ -9,6 +10,8 @@ from collections.abc import Callable
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
 
 import av
 import lz4.frame
@@ -16,17 +19,27 @@ import numpy as np
 import pytest
 import zstandard
 from av.video.codeccontext import VideoCodecContext
+from google.protobuf import descriptor_pb2, descriptor_pool, message_factory, timestamp_pb2
+from google.protobuf.message import Message as ProtobufMessage
 from hebbian_mcap import (
     COMPRESSED_VIDEO_SCHEMA,
     ROS2_COMPRESSED_VIDEO_SCHEMA,
     ROS2_COMPRESSED_VIDEO_SCHEMA_NAME,
     encode_compressed_video,
 )
-from hebbian_mcap.video import CameraExportLimits, McapMediaError, export_mcap_camera
+from hebbian_mcap.video import (
+    MAXIMUM_FRAME_BYTES,
+    CameraExportLimits,
+    McapMediaError,
+    export_mcap_camera,
+)
 from mcap.data_stream import RecordBuilder
 from mcap.reader import make_reader
 from mcap.records import Channel, Chunk, ChunkIndex, DataEnd, Footer, Header, Message, Schema
 from mcap.writer import CompressionType, IndexType, Writer
+
+_DESCRIPTOR_PB2 = cast(Any, descriptor_pb2)
+_DESCRIPTOR_POOL = cast(Any, descriptor_pool)
 
 CAMERA_START_NS = 1_700_000_000_000_000_000
 BACK_CAMERA_START_NS = CAMERA_START_NS + 1_000_000_000
@@ -120,6 +133,147 @@ def _write_image_mcap(
         writer.finish()
 
 
+def _add_protobuf_field(
+    message: _DESCRIPTOR_PB2.DescriptorProto,
+    name: str,
+    number: int,
+    field_type: int,
+    type_name: str | None = None,
+) -> None:
+    field = message.field.add()
+    field.name = name
+    field.number = number
+    field.label = _DESCRIPTOR_PB2.FieldDescriptorProto.LABEL_OPTIONAL
+    field.type = field_type
+    if type_name is not None:
+        field.type_name = type_name
+
+
+def _foxglove_image_protobuf_schema(message_name: str) -> tuple[bytes, type[ProtobufMessage]]:
+    field_types = _DESCRIPTOR_PB2.FieldDescriptorProto
+    timestamp = ("timestamp", 1, field_types.TYPE_MESSAGE, ".google.protobuf.Timestamp")
+    fields_by_message = {
+        "RawImage": [
+            timestamp,
+            ("width", 2, field_types.TYPE_UINT32, None),
+            ("height", 3, field_types.TYPE_UINT32, None),
+            ("encoding", 4, field_types.TYPE_STRING, None),
+            ("step", 5, field_types.TYPE_UINT32, None),
+            ("data", 6, field_types.TYPE_BYTES, None),
+            ("frame_id", 7, field_types.TYPE_STRING, None),
+        ],
+        "CompressedImage": [
+            timestamp,
+            ("data", 2, field_types.TYPE_BYTES, None),
+            ("format", 3, field_types.TYPE_STRING, None),
+            ("frame_id", 4, field_types.TYPE_STRING, None),
+        ],
+    }
+    files = _DESCRIPTOR_PB2.FileDescriptorSet()
+    timestamp_pb2.DESCRIPTOR.CopyToProto(files.file.add())
+    image_file = files.file.add()
+    image_file.name = f"foxglove/{message_name}.proto"
+    image_file.package = "foxglove"
+    image_file.syntax = "proto3"
+    image_file.dependency.append("google/protobuf/timestamp.proto")
+    message = image_file.message_type.add()
+    message.name = message_name
+    for name, number, field_type, type_name in fields_by_message[message_name]:
+        _add_protobuf_field(message, name, number, field_type, type_name)
+
+    schema_data = files.SerializeToString()
+    pool = _DESCRIPTOR_POOL.DescriptorPool()
+    for file in files.file:
+        pool.Add(file)
+    message_type = message_factory.GetMessageClass(
+        pool.FindMessageTypeByName(f"foxglove.{message_name}")
+    )
+    return schema_data, message_type
+
+
+def _write_protobuf_image_mcap(path: Path, *, compressed: bool) -> None:
+    message_name = "CompressedImage" if compressed else "RawImage"
+    schema_data, message_type = _foxglove_image_protobuf_schema(message_name)
+    with path.open("wb") as output:
+        writer = Writer(output)
+        writer.start()
+        schema = writer.register_schema(f"foxglove.{message_name}", "protobuf", schema_data)
+        channel = writer.register_channel("/protobuf/image", "protobuf", schema)
+        for frame_index, offset in enumerate(FRAME_TIMES_NS):
+            if compressed:
+                message = cast(Any, message_type)(data=_encode_image("png", 16), format="png")
+            else:
+                message = cast(Any, message_type)(
+                    width=16,
+                    height=16,
+                    encoding="rgb8",
+                    step=48,
+                    data=bytes([frame_index * 40]) * (16 * 16 * 3),
+                )
+            timestamp = CAMERA_START_NS + offset
+            writer.add_message(channel, timestamp, message.SerializeToString(), timestamp)
+        writer.finish()
+
+
+def _ros2_image_definition(*, compressed: bool) -> str:
+    root_fields = (
+        "std_msgs/Header header\nstring format\nuint8[] data\n"
+        if compressed
+        else "std_msgs/Header header\nuint32 height\nuint32 width\nstring encoding\n"
+        "uint8 is_bigendian\nuint32 step\nuint8[] data\n"
+    )
+    return (
+        root_fields
+        + """================================================================================
+MSG: std_msgs/Header
+builtin_interfaces/Time stamp
+string frame_id
+================================================================================
+MSG: builtin_interfaces/Time
+int32 sec
+uint32 nanosec
+"""
+    )
+
+
+def _write_ros2_image_mcap(path: Path, *, compressed: bool) -> None:
+    from mcap_ros2.writer import Writer as Ros2Writer
+
+    schema_name = "sensor_msgs/msg/CompressedImage" if compressed else "sensor_msgs/msg/Image"
+    writer = Ros2Writer(str(path))
+    schema = writer.register_msgdef(schema_name, _ros2_image_definition(compressed=compressed))
+    for frame_index, offset in enumerate(FRAME_TIMES_NS):
+        header = SimpleNamespace(
+            stamp=SimpleNamespace(sec=0, nanosec=0),
+            frame_id="camera",
+        )
+        if compressed:
+            message = SimpleNamespace(
+                header=header,
+                format="png",
+                data=_encode_image("png", 16),
+            )
+        else:
+            message = SimpleNamespace(
+                header=header,
+                height=16,
+                width=16,
+                encoding="rgb8",
+                is_bigendian=0,
+                step=48,
+                data=bytes([frame_index * 40]) * (16 * 16 * 3),
+            )
+        timestamp = CAMERA_START_NS + offset
+        writer.write_message(
+            "/ros/image",
+            schema,
+            message,
+            log_time=timestamp,
+            publish_time=timestamp,
+        )
+    writer.finish()
+
+
 def _encode_image(codec_name: str, width: int) -> bytes:
     encoder = av.CodecContext.create(codec_name, "w")
     assert isinstance(encoder, VideoCodecContext)
@@ -138,6 +292,45 @@ def _read_timed_frames(path: Path) -> list[av.VideoFrame]:
         assert frame.time_base is not None
         assert frame.pts * frame.time_base == Fraction(timestamp_us, 1_000_000)
     return frames
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        (field, value)
+        for field in ("maximum_frame_pixels", "maximum_chunk_bytes")
+        for value in (0, -1, 1.5, True)
+    ],
+)
+def test_integer_export_limits_reject_nonpositive_or_noninteger_values(
+    field: str, value: object
+) -> None:
+    with pytest.raises(ValueError, match="must be a positive integer"):
+        cast(Any, CameraExportLimits)(**{field: value})
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        (field, value)
+        for field in (
+            "maximum_frames_per_second",
+            "minimum_duration_seconds",
+            "maximum_duration_seconds",
+        )
+        for value in (0, -1, math.nan, math.inf, True, "30")
+    ],
+)
+def test_rate_and_duration_export_limits_are_finite_positive_numbers(
+    field: str, value: object
+) -> None:
+    with pytest.raises(ValueError, match="finite and positive"):
+        cast(Any, CameraExportLimits)(**{field: value})
+
+
+def test_export_limits_reject_reversed_durations() -> None:
+    with pytest.raises(ValueError, match="duration limits are reversed"):
+        CameraExportLimits(minimum_duration_seconds=2, maximum_duration_seconds=1)
 
 
 @pytest.mark.parametrize("repeat_parameter_sets", [True, False])
@@ -270,6 +463,114 @@ def test_selected_image_camera_respects_pixel_limits_and_preserves_timing(
             np.testing.assert_array_equal(frame.to_ndarray(format="rgb24"), pixels)
 
 
+@pytest.mark.parametrize("compressed", [False, True], ids=["raw", "compressed"])
+def test_ros2_cdr_image_camera_exports_with_log_timing(tmp_path: Path, compressed: bool) -> None:
+    source = tmp_path / "ros2-image.mcap"
+    _write_ros2_image_mcap(source, compressed=compressed)
+
+    result = export_mcap_camera(source, tmp_path / "ros2-image.mp4", limits=LIMITS)
+
+    assert result.camera_topic == "/ros/image"
+    assert result.start_timestamp_ns == CAMERA_START_NS
+    frames = _read_timed_frames(result.video_path)
+    if compressed:
+        assert len(frames) == len(FRAME_TIMES_NS)
+    else:
+        assert [int(frame.to_ndarray(format="rgb24")[0, 0, 0]) for frame in frames] == [
+            0,
+            40,
+            80,
+            120,
+        ]
+
+
+@pytest.mark.parametrize("compressed", [False, True], ids=["raw", "compressed"])
+def test_protobuf_image_camera_exports_with_log_timing(tmp_path: Path, compressed: bool) -> None:
+    source = tmp_path / "protobuf-image.mcap"
+    _write_protobuf_image_mcap(source, compressed=compressed)
+
+    result = export_mcap_camera(source, tmp_path / "protobuf-image.mp4", limits=LIMITS)
+
+    assert result.camera_topic == "/protobuf/image"
+    assert result.start_timestamp_ns == CAMERA_START_NS
+    frames = _read_timed_frames(result.video_path)
+    if compressed:
+        assert len(frames) == len(FRAME_TIMES_NS)
+    else:
+        assert [int(frame.to_ndarray(format="rgb24")[0, 0, 0]) for frame in frames] == [
+            0,
+            40,
+            80,
+            120,
+        ]
+
+
+@pytest.mark.parametrize("encoding", ["rgba8", "bgra8", "mono8"])
+def test_additional_raw_pixel_formats_preserve_color_channel_order(
+    tmp_path: Path, encoding: str
+) -> None:
+    source = tmp_path / f"{encoding}.mcap"
+    rgb = np.arange(16 * 16 * 3, dtype=np.uint8).reshape(16, 16, 3)
+    alpha = np.full((16, 16, 1), 255, dtype=np.uint8)
+    if encoding == "rgba8":
+        stored = np.concatenate((rgb, alpha), axis=2)
+        expected = rgb
+    elif encoding == "bgra8":
+        stored = np.concatenate((rgb[..., ::-1], alpha), axis=2)
+        expected = rgb
+    else:
+        stored = rgb[:, :, 0]
+        expected = np.repeat(stored[:, :, None], 3, axis=2)
+    channels = 1 if encoding == "mono8" else 4
+    payload: dict[str, object] = {
+        "width": 16,
+        "height": 16,
+        "step": 16 * channels,
+        "encoding": encoding,
+        "data": list(stored.tobytes()),
+    }
+    _write_image_mcap(source, [(offset, payload) for offset in FRAME_TIMES_NS])
+
+    result = export_mcap_camera(source, tmp_path / "camera.mp4", limits=LIMITS)
+
+    with av.open(result.video_path) as video:
+        frame = next(video.decode(video=0))
+    np.testing.assert_array_equal(frame.to_ndarray(format="rgb24"), expected)
+
+
+@pytest.mark.parametrize(
+    ("data", "error_pattern"),
+    [
+        ([], "empty or exceeds the byte limit"),
+        (None, "has no byte payload"),
+        ([True] * (16 * 16 * 3), "must contain integer bytes"),
+    ],
+    ids=["empty", "missing", "noninteger"],
+)
+def test_invalid_image_payloads_are_rejected_before_decoding(
+    tmp_path: Path, data: object, error_pattern: str
+) -> None:
+    source = tmp_path / "invalid-payload.mcap"
+    payload = {**_raw_image(), "data": data}
+    _write_image_mcap(source, [(0, payload), (1_000_000_000, payload)])
+
+    with pytest.raises(McapMediaError, match=error_pattern):
+        export_mcap_camera(source, tmp_path / "camera.mp4", limits=LIMITS)
+
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_oversized_video_payload_is_rejected_before_decoding(tmp_path: Path) -> None:
+    source = tmp_path / "oversized-payload.mcap"
+    packets = [bytes(MAXIMUM_FRAME_BYTES + 1), *_h264_packets()[1:]]
+    _write_h264_mcap(source, packets=packets)
+
+    with pytest.raises(McapMediaError, match="empty or exceeds the byte limit"):
+        export_mcap_camera(source, tmp_path / "camera.mp4", limits=LIMITS)
+
+    assert list(tmp_path.iterdir()) == [source]
+
+
 @pytest.mark.parametrize(
     ("use_chunking", "compression"),
     [(True, CompressionType.ZSTD), (True, CompressionType.LZ4), (False, CompressionType.NONE)],
@@ -327,6 +628,17 @@ def test_unindexed_image_mcap_exports_frames_written_out_of_log_time_order(
         ),
         (LIMITS, (0, 100, 1_000_000_000, 2_000_000_000), "MP4 timing range"),
         (LIMITS, (0, 2_147_483_648_000, 2_148_483_648_000, 2_149_483_648_000), "MP4 timing range"),
+        (LIMITS, (0, 0, 1_000_000_000, 2_000_000_000), "strictly increasing"),
+        (replace(LIMITS, minimum_duration_seconds=7), FRAME_TIMES_NS, "outside the export limits"),
+        (
+            CameraExportLimits(
+                maximum_frame_pixels=256,
+                maximum_duration_seconds=1,
+                maximum_frames_per_second=3,
+            ),
+            (0, 10_000_000, 20_000_000, 1_000_000_000),
+            "frame count exceeds",
+        ),
     ),
 )
 def test_rejected_mcap_leaves_original_without_publishing_output(
@@ -340,6 +652,43 @@ def test_rejected_mcap_leaves_original_without_publishing_output(
 
     assert list(tmp_path.iterdir()) == [source]
     assert source.read_bytes() == original_bytes
+
+
+def test_empty_source_is_rejected_before_exporting(tmp_path: Path) -> None:
+    source = tmp_path / "empty.mcap"
+    source.write_bytes(b"")
+
+    with pytest.raises(McapMediaError, match="nonempty local file"):
+        export_mcap_camera(source, tmp_path / "camera.mp4", limits=LIMITS)
+
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_camera_export_requires_two_frames(tmp_path: Path) -> None:
+    source = tmp_path / "one-frame.mcap"
+    _write_h264_mcap(source, packets=_h264_packets()[:1], frame_times_ns=(0,))
+    with pytest.raises(McapMediaError, match="requires at least two frames"):
+        export_mcap_camera(source, tmp_path / "camera.mp4", limits=LIMITS)
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_camera_export_rejects_a_recording_without_camera_frames(tmp_path: Path) -> None:
+    source = tmp_path / "empty.mcap"
+    _write_h264_mcap(source, packets=[], frame_times_ns=())
+    with pytest.raises(McapMediaError, match="has no frames"):
+        export_mcap_camera(source, tmp_path / "camera.mp4", limits=LIMITS)
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_h264_starting_with_a_configured_delta_frame_is_rejected(tmp_path: Path) -> None:
+    source = tmp_path / "delta-start.mcap"
+    packets = _h264_packets()
+    delta_first = packets[0].replace(b"\x00\x00\x01\x65", b"\x00\x00\x01\x41", 1)
+    assert delta_first != packets[0]
+    _write_h264_mcap(source, packets=[delta_first, *packets[1:]])
+    with pytest.raises(McapMediaError, match="must start with a configured keyframe"):
+        export_mcap_camera(source, tmp_path / "camera.mp4", limits=LIMITS)
+    assert list(tmp_path.iterdir()) == [source]
 
 
 def test_h264_with_b_frames_is_rejected(tmp_path: Path) -> None:
@@ -584,8 +933,6 @@ def test_invalid_mcap_is_reported_as_a_camera_export_error(tmp_path: Path) -> No
 
 @pytest.mark.parametrize("data_field_type", ["uint8", "byte"])
 def test_ros2_cdr_video_preserves_log_timing(tmp_path: Path, data_field_type: str) -> None:
-    from types import SimpleNamespace
-
     from mcap_ros2.writer import Writer as Ros2Writer
 
     source = tmp_path / "cdr.mcap"

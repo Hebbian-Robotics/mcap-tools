@@ -42,30 +42,66 @@ function videoPackets(): VideoPacket[] {
   return packets.slice(0, 3);
 }
 
-test("remuxing preserves captured frame intervals and picture size", async () => {
-  const mp4 = await remuxToMp4(videoPackets(), 16, 8);
+async function inspectMp4(mp4: Uint8Array) {
   using input = new Input({
     source: new BufferSource(mp4),
     formats: ALL_FORMATS,
   });
   const track = await input.getPrimaryVideoTrack();
   if (!track) throw new Error("No video track");
-  expect([track.codec, track.displayWidth, track.displayHeight]).toEqual([
-    "avc",
-    16,
-    8,
-  ]);
   const timestamps: number[] = [];
   const packetTypes: string[] = [];
   for await (const packet of new EncodedPacketSink(track).packets()) {
     timestamps.push(packet.timestamp);
     packetTypes.push(packet.type);
   }
+  return {
+    codec: track.codec,
+    displayWidth: track.displayWidth,
+    displayHeight: track.displayHeight,
+    timestamps,
+    packetTypes,
+  };
+}
+
+function annexBNalUnitStart(data: Uint8Array, nalUnitType: number): number {
+  for (let index = 0; index + 3 < data.length; index++) {
+    const header = data[index + 3];
+    if (
+      data[index] === 0 &&
+      data[index + 1] === 0 &&
+      data[index + 2] === 1 &&
+      header !== undefined &&
+      (header & 0x1f) === nalUnitType
+    )
+      return index > 0 && data[index - 1] === 0 ? index - 1 : index;
+  }
+  throw new Error(`Fixture packet has no NAL unit type ${nalUnitType}`);
+}
+
+test("remuxing preserves captured frame intervals and picture size", async () => {
+  const mp4 = await inspectMp4(await remuxToMp4(videoPackets(), 16, 8));
+  expect([mp4.codec, mp4.displayWidth, mp4.displayHeight]).toEqual([
+    "avc",
+    16,
+    8,
+  ]);
   // Players seek to key frames, so a mislabeled delta frame breaks seeking.
-  expect(packetTypes).toEqual(["key", "delta", "delta"]);
-  expect(timestamps).toHaveLength(3);
+  expect(mp4.packetTypes).toEqual(["key", "delta", "delta"]);
+  expect(mp4.timestamps).toHaveLength(3);
   for (const [index, expected] of [0, 0.066667, 0.175111].entries())
-    expect(timestamps[index]).toBeCloseTo(expected, 4);
+    expect(mp4.timestamps[index]).toBeCloseTo(expected, 4);
+});
+
+test("remux labels later key frames as seek points", async () => {
+  const packets = videoPackets();
+  const [first, second] = packets;
+  if (!first || !second) throw new Error("Fixture needs two video packets");
+  second.data = first.data;
+
+  const mp4 = await inspectMp4(await remuxToMp4(packets, 16, 8));
+
+  expect(mp4.packetTypes).toEqual(["key", "key", "delta"]);
 });
 
 test("an empty clip is refused instead of producing an unusable movie", async () => {
@@ -83,6 +119,27 @@ test("remux rejects a first packet with parameter sets but no key frame", async 
   first.data = Uint8Array.of(...parameterSets, ...second.data);
   await expect(remuxToMp4(packets, 16, 8)).rejects.toThrow(
     "must be a key frame with SPS and PPS",
+  );
+});
+
+test("remux rejects a first key frame without parameter sets", async () => {
+  const packets = videoPackets();
+  const [first] = packets;
+  if (!first) throw new Error("Fixture needs a video packet");
+  first.data = first.data.subarray(annexBNalUnitStart(first.data, 5));
+  await expect(remuxToMp4(packets, 16, 8)).rejects.toThrow(
+    "must be a key frame with SPS and PPS",
+  );
+});
+
+test.each([
+  [0, 8],
+  [-1, 8],
+  [1.5, 8],
+  [16, 0],
+])("remux rejects invalid picture dimensions %#", async (width, height) => {
+  await expect(remuxToMp4(videoPackets(), width, height)).rejects.toThrow(
+    RangeError,
   );
 });
 

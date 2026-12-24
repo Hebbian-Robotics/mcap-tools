@@ -115,6 +115,52 @@ def test_round_trip_two_groups(tmp_path: Path, compression: str, wire_encoding: 
     _assert_grouped_chunks(path, group_by_channel, wire_encoding)
 
 
+def _message_channels_by_chunk(stream: BytesIO) -> list[list[int]]:
+    stream.seek(0)
+    return [
+        [record.channel_id for record in breakup_chunk(chunk) if isinstance(record, Message)]
+        for chunk in StreamReader(stream, emit_chunks=True).records
+        if isinstance(chunk, Chunk)
+    ]
+
+
+def test_finish_flushes_groups_in_registration_order() -> None:
+    stream = BytesIO()
+    with GroupedMcapWriter(stream) as writer:
+        first = writer.register_channel("/first", "json", NO_SCHEMA_ID, group="first")
+        second = writer.register_channel("/second", "json", NO_SCHEMA_ID, group="second")
+        writer.write_message(second, 0, b"second")
+        writer.write_message(first, 0, b"first")
+
+    assert _message_channels_by_chunk(stream) == [[first], [second]]
+
+
+def test_identical_channels_can_belong_to_distinct_groups() -> None:
+    stream = BytesIO()
+    metadata = {"same": "channel"}
+    with GroupedMcapWriter(stream) as writer:
+        first = writer.register_channel(
+            "/same", "json", NO_SCHEMA_ID, group="first", metadata=metadata
+        )
+        second = writer.register_channel(
+            "/same", "json", NO_SCHEMA_ID, group="second", metadata=metadata
+        )
+        writer.write_message(first, 0, b"first")
+        writer.write_message(second, 0, b"second")
+
+    assert first != second
+    assert _message_channels_by_chunk(stream) == [[first], [second]]
+    stream.seek(0)
+    reader = make_reader(stream, validate_crcs=True)
+    summary = reader.get_summary()
+    assert summary is not None
+    assert len(summary.channels) == 2
+    assert [(message.channel_id, message.data) for _, _, message in reader.iter_messages()] == [
+        (first, b"first"),
+        (second, b"second"),
+    ]
+
+
 def test_metadata_and_attachment_round_trip(tmp_path: Path) -> None:
     mcap_path = tmp_path / "episode.mcap"
     episode_metadata = {"operator": "op-7", "success": "true"}

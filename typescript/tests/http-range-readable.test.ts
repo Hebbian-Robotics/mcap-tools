@@ -26,11 +26,14 @@ async function withRecording(
   content: Uint8Array,
   serve: (requestNumber: number) => RangeResponse,
   run: (readable: IReadable) => Promise<void>,
+  contentLength: string | null = String(content.length),
 ) {
   let requests = 0;
   const server = createServer((request, response) => {
     if (request.method === "HEAD") {
-      response.writeHead(200, { "content-length": content.length }).end();
+      if (contentLength !== null)
+        response.setHeader("content-length", contentLength);
+      response.writeHead(200).end();
       return;
     }
     const responseKind = serve(++requests);
@@ -88,6 +91,20 @@ test.each([
   },
 );
 
+test.each([null, "not-a-length"])(
+  "rejects a HEAD response without a usable content length",
+  async (contentLength) => {
+    await withRecording(
+      Buffer.from("recording bytes"),
+      () => "partial",
+      async (readable) => {
+        await expect(readable.read(0n, 1n)).rejects.toThrow(RemoteFileError);
+      },
+      contentLength,
+    );
+  },
+);
+
 test("a transient outage during concurrent indexed playback retries once for all readers", async () => {
   const recording = new TempBuffer();
   const writer = new McapWriter({ writable: recording, chunkSize: 1 });
@@ -127,6 +144,21 @@ test("a transient outage during concurrent indexed playback retries once for all
       }
       expect(await Promise.all([play(), play()])).toEqual([samples, samples]);
       expect(requests).toBe(2);
+    },
+  );
+});
+
+test("a persistent outage exhausts both retries before failing", async () => {
+  let requests = 0;
+  await withRecording(
+    Buffer.from("recording bytes"),
+    () => {
+      requests += 1;
+      return 503;
+    },
+    async (readable) => {
+      await expect(readable.read(3n, 6n)).rejects.toThrow(RemoteFileError);
+      expect(requests).toBe(3);
     },
   );
 });
