@@ -133,11 +133,13 @@ def _write_protobuf_compressed_image_mcap(path: Path) -> None:
     from mcap_protobuf.writer import Writer as ProtobufWriter
 
     writer = ProtobufWriter(str(path))
-    for offset in FRAME_TIMES_NS:
+    for frame_index, offset in enumerate(FRAME_TIMES_NS):
         timestamp = CAMERA_START_NS + offset
         writer.write_message(
             "/protobuf/image",
-            CompressedImage(data=_encode_image("png", 16), format="png"),
+            CompressedImage(
+                data=_encode_image("png", 16, pixel_value=frame_index * 40), format="png"
+            ),
             log_time=timestamp,
             publish_time=timestamp,
         )
@@ -189,12 +191,12 @@ def _write_ros2_raw_image_mcap(path: Path) -> None:
     writer.finish()
 
 
-def _encode_image(codec_name: str, width: int) -> bytes:
+def _encode_image(codec_name: str, width: int, pixel_value: int = 0) -> bytes:
     encoder = av.CodecContext.create(codec_name, "w")
     assert isinstance(encoder, VideoCodecContext)
     encoder.width = encoder.height = width
     encoder.pix_fmt = "yuvj420p" if codec_name == "mjpeg" else "rgb24"
-    frame = av.VideoFrame.from_ndarray(np.zeros((width, width, 3), dtype=np.uint8))
+    frame = av.VideoFrame.from_ndarray(np.full((width, width, 3), pixel_value, dtype=np.uint8))
     return bytes(encoder.encode(frame.reformat(format=encoder.pix_fmt))[0])
 
 
@@ -363,15 +365,15 @@ def test_selected_image_camera_respects_pixel_limits_and_preserves_timing(
 
 
 @pytest.mark.parametrize(
-    ("write_mcap", "compressed", "topic"),
+    ("write_mcap", "topic"),
     [
-        (_write_ros2_raw_image_mcap, False, "/ros/image"),
-        (_write_protobuf_compressed_image_mcap, True, "/protobuf/image"),
+        (_write_ros2_raw_image_mcap, "/ros/image"),
+        (_write_protobuf_compressed_image_mcap, "/protobuf/image"),
     ],
     ids=["ros2-cdr-raw", "protobuf-compressed"],
 )
-def test_binary_encoded_image_camera_exports_with_log_timing(
-    tmp_path: Path, write_mcap: Callable[[Path], None], compressed: bool, topic: str
+def test_binary_encoded_image_camera_preserves_pixels_and_log_timing(
+    tmp_path: Path, write_mcap: Callable[[Path], None], topic: str
 ) -> None:
     source = tmp_path / "image.mcap"
     write_mcap(source)
@@ -380,16 +382,9 @@ def test_binary_encoded_image_camera_exports_with_log_timing(
 
     assert result.camera_topic == topic
     assert result.start_timestamp_ns == CAMERA_START_NS
-    frames = _read_timed_frames(result.video_path)
-    if compressed:
-        assert len(frames) == len(FRAME_TIMES_NS)
-    else:
-        assert [int(frame.to_ndarray(format="rgb24")[0, 0, 0]) for frame in frames] == [
-            0,
-            40,
-            80,
-            120,
-        ]
+    for frame_index, frame in enumerate(_read_timed_frames(result.video_path)):
+        expected = np.full((16, 16, 3), frame_index * 40, dtype=np.uint8)
+        np.testing.assert_array_equal(frame.to_ndarray(format="rgb24"), expected)
 
 
 @pytest.mark.parametrize("encoding", ["rgba8", "mono8"])

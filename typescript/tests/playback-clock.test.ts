@@ -45,6 +45,7 @@ function cameraClip(readyState: number): SyncedClip & { failed: boolean } {
     durationSeconds: 10,
     failed: false,
     setIdle: () => {},
+    cacheLocally: async () => {},
   };
 }
 
