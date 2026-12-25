@@ -206,7 +206,7 @@ jobs:
     name: CI gate
     if: ${{ always() }}
     needs: [changes, docs, rust-checks, native, browser]
-    runs-on: ${{ needs.changes.outputs.light-runner }}
+    runs-on: ${{ needs.changes.outputs.light-runner || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Require successful CI
