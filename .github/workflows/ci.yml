@@ -11,11 +11,13 @@ concurrency:
   cancel-in-progress: true
 jobs:
   changes:
-    runs-on: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: read
     outputs:
+      light-runner: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && (github.actor == 'dependabot[bot]' || (contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) && !endsWith(github.actor, '[bot]'))))) && 'jog' || 'ubuntu-latest' }}
+      compile-runner: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && (github.actor == 'dependabot[bot]' || (contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) && !endsWith(github.actor, '[bot]'))))) && 'jog-4vcpu' || 'ubuntu-latest' }}
       code: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.code == 'true' }}
       browser: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.browser == 'true' }}
       docs: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.docs == 'true' }}
@@ -56,7 +58,7 @@ jobs:
   docs:
     needs: changes
     if: needs.changes.outputs.docs == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog' || 'ubuntu-latest' }}
+    runs-on: ${{ needs.changes.outputs.light-runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,7 +70,7 @@ jobs:
   rust-checks:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog-4vcpu' || 'ubuntu-latest' }}
+    runs-on: ${{ needs.changes.outputs.compile-runner }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -122,7 +124,7 @@ jobs:
             runner: macos-latest
           - os: windows-latest
             runner: windows-latest
-    runs-on: ${{ (matrix.os == 'ubuntu-latest' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog-4vcpu') || matrix.runner }}
+    runs-on: ${{ (matrix.os == 'ubuntu-latest' && needs.changes.outputs.compile-runner) || matrix.runner }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -184,7 +186,7 @@ jobs:
   browser:
     needs: changes
     if: needs.changes.outputs.browser == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog-4vcpu' || 'ubuntu-latest' }}
+    runs-on: ${{ needs.changes.outputs.compile-runner }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -204,7 +206,7 @@ jobs:
     name: CI gate
     if: ${{ always() }}
     needs: [changes, docs, rust-checks, native, browser]
-    runs-on: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))) && 'jog' || 'ubuntu-latest' }}
+    runs-on: ${{ needs.changes.outputs.light-runner }}
     timeout-minutes: 5
     steps:
       - name: Require successful CI
