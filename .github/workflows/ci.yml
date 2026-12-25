@@ -143,15 +143,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Jog only runs Ubuntu; macOS and Windows stay on GitHub-hosted runners.
-          - os: ubuntu-latest
-            runner: ubuntu-latest
-          - os: macos-latest
-            runner: macos-latest
-          - os: windows-latest
-            runner: windows-latest
-    runs-on: ${{ (matrix.os == 'ubuntu-latest' && needs.changes.outputs.compile_runner) || matrix.runner }}
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    # Jog only runs Ubuntu; macOS and Windows stay on GitHub-hosted runners.
+    runs-on: ${{ (matrix.os == 'ubuntu-latest' && needs.changes.outputs.compile_runner) || matrix.os }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
