@@ -84,7 +84,14 @@ timing and limits.
 
 Only the video extra installs PyAV, NumPy and message decoders. The base Python
 writer and Rust crate do not need video codecs. `hebbian_mcap.h264` provides
-standard-library-only Annex B inspection and repair helpers.
+Annex B inspection and delimiter repair through [Framekit](crates/framekit/README.md),
+a standalone Rust crate in this workspace.
+
+With the local build, select a camera segment by passing `start_ns` and
+`end_ns` to `export_mcap_camera`, or `--start-ns` and `--end-ns` to
+`mcap-export`. These are absolute MCAP log timestamps in nanoseconds. The
+start is included and the end excluded. Choose a configured keyframe as
+the first frame and export each resolution separately.
 
 ## References and development
 

@@ -4,6 +4,7 @@ import pytest
 from hebbian_mcap.h264 import (
     AccessUnit,
     PictureCodingScan,
+    PictureCodingScanner,
     count_h264_pictures,
     ensure_access_unit_delimiter,
     scan_picture_coding_types,
@@ -168,3 +169,23 @@ def test_scan_counts_a_b_slice_with_emulation_prevention_as_part_of_its_picture(
     assert scan_picture_coding_types(stream) == PictureCodingScan(
         picture_count=3, b_picture_count=2, reorder_depth=2, trailing_b_pictures=0
     )
+
+
+def test_incremental_scan_preserves_reorder_depth_across_access_units() -> None:
+    scanner = PictureCodingScanner()
+    prefix = b"\x00\x00\x01\x41"
+    scanner.update(prefix + _slice_header_rbsp(0, 1))
+    first = scanner.result()
+    scanner.update(prefix + _slice_header_rbsp(0, 0) + prefix + _slice_header_rbsp(1, 6))
+    assert scanner.result() == PictureCodingScan(2, 2, 2, 2)
+    scanner.update(prefix + _slice_header_rbsp(0, 0))
+    assert scanner.result() == PictureCodingScan(3, 2, 2, 0)
+    assert first == PictureCodingScan(1, 1, 1, 1)
+
+
+def test_excerpt_can_count_picture_starts_without_classifying_an_orphan_slice() -> None:
+    prefix = b"\x00\x00\x01\x41"
+    excerpt = prefix + _slice_header_rbsp(3, 0) + prefix + _slice_header_rbsp(0, 2)
+    assert count_h264_pictures(excerpt) == 1
+    with pytest.raises(ValueError, match="before any picture starts"):
+        scan_picture_coding_types(excerpt)

@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "hebbian-framekit"
+version = "0.1.0"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+description = "Capture-timed frame intervals and H.264 inspection"
+
+[tool.maturin]
+module-name = "framekit"
+features = ["pyo3/extension-module"]

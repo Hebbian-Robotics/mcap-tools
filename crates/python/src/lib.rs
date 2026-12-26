@@ -6,6 +6,7 @@ use hebbian_mcap::{
 use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
     prelude::*,
+    pybacked::PyBackedBytes,
     types::{PyBytes, PyModule},
 };
 use std::{
@@ -146,6 +147,29 @@ impl NativeWriter {
                 data,
             )
             .map_err(python_error)
+    }
+
+    fn write_merged(&mut self, messages: &Bound<'_, PyAny>) -> PyResult<()> {
+        let mut batch = Vec::new();
+        for entry in messages.try_iter()? {
+            let (channel_id, log_time, data, publish_time, sequence): (
+                u16,
+                u64,
+                PyBackedBytes,
+                u64,
+                u32,
+            ) = entry?.extract()?;
+            batch.push((
+                mcap::records::MessageHeader {
+                    channel_id,
+                    log_time,
+                    publish_time,
+                    sequence,
+                },
+                data,
+            ));
+        }
+        self.active()?.write_merged(batch).map_err(python_error)
     }
 
     fn add_metadata(&mut self, name: String, metadata: BTreeMap<String, String>) -> PyResult<()> {
@@ -294,6 +318,7 @@ fn native_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let defaults = WriterOptions::default();
     module.add("DEFAULT_CHUNK_SIZE_BYTES", defaults.chunk_size)?;
     module.add("DEFAULT_LIBRARY_IDENTIFIER", defaults.library)?;
+    framekit_native::register(module)?;
     module.add_class::<NativeWriter>()?;
     module.add_function(wrap_pyfunction!(encode_compressed_video, module)?)?;
     module.add_function(wrap_pyfunction!(encode_joint_state, module)?)?;

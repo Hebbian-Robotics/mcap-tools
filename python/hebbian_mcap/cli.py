@@ -12,6 +12,8 @@ def main() -> None:
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--topic", help="Exact camera topic; required for multi-camera recordings")
+    parser.add_argument("--start-ns", type=int, default=0, help="First included MCAP log time")
+    parser.add_argument("--end-ns", type=int, default=2**64, help="First excluded MCAP log time")
     arguments = parser.parse_args()
     try:
         from .video import McapMediaError, export_mcap_camera
@@ -31,9 +33,13 @@ def main() -> None:
         )
     try:
         result = export_mcap_camera(
-            arguments.source, arguments.output, camera_topic=arguments.topic
+            arguments.source,
+            arguments.output,
+            camera_topic=arguments.topic,
+            start_ns=arguments.start_ns,
+            end_ns=arguments.end_ns,
         )
-    except (McapMediaError, OSError) as error:
+    except (McapMediaError, OSError, ValueError) as error:
         parser.error(str(error))
     print(
         json.dumps(

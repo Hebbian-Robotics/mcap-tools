@@ -903,3 +903,41 @@ def test_exports_a_rust_written_recording_with_separate_telemetry(tmp_path: Path
     assert result.duration_millis == SOURCE_DURATION_MILLIS
     with av.open(result.video_path) as output:
         assert len(list(output.decode(video=0))) == len(FRAME_TIMES_NS)
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_window_excludes_resolution_changes_on_both_sides(tmp_path: Path, indexed: bool) -> None:
+    source = tmp_path / "segments.mcap"
+    packets = _h264_packets(32)[:2] + _h264_packets()[:2] + _h264_packets(32)[:2]
+    with source.open("wb") as output:
+        writer = Writer(output, index_types=IndexType.ALL if indexed else IndexType.NONE)
+        writer.start()
+        schema = writer.register_schema(
+            "foxglove.CompressedVideo", "protobuf", COMPRESSED_VIDEO_SCHEMA
+        )
+        channel = writer.register_channel("/camera", "protobuf", schema)
+        for index, packet in enumerate(packets):
+            timestamp = CAMERA_START_NS + index * 40_000_000
+            payload = encode_compressed_video(timestamp, "camera", packet, "h264")
+            writer.add_message(channel, timestamp, payload, timestamp)
+        writer.finish()
+    start = CAMERA_START_NS + 80_000_000
+    result = export_mcap_camera(
+        source, tmp_path / "segment.mp4", start_ns=start, end_ns=start + 80_000_000, limits=LIMITS
+    )
+    assert result.start_timestamp_ns == start
+    assert result.duration_millis == 80
+    with av.open(result.video_path) as video:
+        frames = list(video.decode(video=0))
+    assert [(frame.width, frame.height) for frame in frames] == [(16, 16), (16, 16)]
+
+
+def test_invalid_or_empty_window_publishes_nothing(tmp_path: Path) -> None:
+    source = tmp_path / "video.mcap"
+    _write_h264_mcap(source)
+    output = tmp_path / "segment.mp4"
+    with pytest.raises(ValueError, match="nonempty"):
+        export_mcap_camera(source, output, start_ns=5, end_ns=5)
+    with pytest.raises(McapMediaError, match="no frames"):
+        export_mcap_camera(source, output, end_ns=CAMERA_START_NS)
+    assert not output.exists()

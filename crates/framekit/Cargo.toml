@@ -1,0 +1,20 @@
+[package]
+name = "framekit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0"
+description = "Annex B picture inspection and capture-timed video intervals"
+publish = false
+repository = "https://github.com/Hebbian-Robotics/mcap-tools"
+
+[dependencies]
+memchr = "2.8"
+thiserror = "2"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+missing_errors_doc = "allow"

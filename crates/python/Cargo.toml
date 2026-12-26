@@ -13,6 +13,7 @@ name = "_native"
 crate-type = ["cdylib"]
 
 [dependencies]
+framekit-python = { path = "../framekit/python" }
 hebbian-mcap = { path = "../mcap-tools", default-features = false, features = ["messages"] }
 pyo3 = { version = "0.30", features = ["abi3-py312"] }
 

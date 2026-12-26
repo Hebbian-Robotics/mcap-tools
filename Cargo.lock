@@ -163,6 +163,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
+name = "framekit"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "thiserror",
+]
+
+[[package]]
+name = "framekit-python"
+version = "0.1.0"
+dependencies = [
+ "framekit",
+ "pyo3",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -177,6 +193,7 @@ dependencies = [
 name = "hebbian-mcap"
 version = "0.1.3"
 dependencies = [
+ "framekit",
  "mcap",
  "prost",
  "prost-types",
@@ -187,6 +204,7 @@ dependencies = [
 name = "hebbian-mcap-python"
 version = "0.1.3"
 dependencies = [
+ "framekit-python",
  "hebbian-mcap",
  "pyo3",
 ]
@@ -278,6 +296,12 @@ dependencies = [
  "thiserror",
  "zstd",
 ]
+
+[[package]]
+name = "memchr"
+version = "2.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "num_cpus"

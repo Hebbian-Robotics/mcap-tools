@@ -44,13 +44,14 @@ from ._native import (
     COMPRESSED_VIDEO_SCHEMA_NAME,
     ROS2_COMPRESSED_VIDEO_SCHEMA,
     ROS2_COMPRESSED_VIDEO_SCHEMA_NAME,
+    VIDEO_TICKS_PER_SECOND,
     CompressedVideoCodec,
+    InspectedPicture,
+    NativeFrameClock,
+    inspect_access_unit,
+    mp4_timing,
 )
-from .h264 import (
-    annex_b_nal_offsets_and_types,
-    inspect_and_delimit_access_unit,
-    split_annex_b_stream,
-)
+from ._native import MAXIMUM_VIDEO_INTERVAL_TICKS as MAXIMUM_VIDEO_INTERVAL_TICKS
 
 PASSTHROUGH_VIDEO_SCHEMA_NAMES = frozenset(
     {COMPRESSED_VIDEO_SCHEMA_NAME, ROS2_COMPRESSED_VIDEO_SCHEMA_NAME}
@@ -65,9 +66,7 @@ MAXIMUM_FRAME_BYTES = 32 * 1024 * 1024
 # default 1 MiB chunk target of neighboring messages.
 DEFAULT_MAXIMUM_CHUNK_BYTES = MAXIMUM_FRAME_BYTES * 3 // 2
 NANOSECONDS_PER_SECOND = 1_000_000_000
-VIDEO_TICKS_PER_SECOND = 1_000_000
 NANOSECONDS_PER_VIDEO_TICK = NANOSECONDS_PER_SECOND // VIDEO_TICKS_PER_SECOND
-MAXIMUM_VIDEO_INTERVAL_TICKS = 2**31 - 1
 VIDEO_TIME_BASE = Fraction(1, VIDEO_TICKS_PER_SECOND)
 COMPRESSED_IMAGE_SCHEMAS = frozenset(
     {"foxglove.CompressedImage", "sensor_msgs/msg/CompressedImage"}
@@ -315,7 +314,23 @@ def _records_at(
     raise McapMediaError("MCAP position does not hold a chunk or message")
 
 
-def _indexed_positions(summary: Summary, channel_id: int) -> array[int]:
+@dataclass(frozen=True, slots=True)
+class _Window:
+    start_ns: int
+    end_ns: int
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.start_ns) is not int
+            or type(self.end_ns) is not int
+            or not 0 <= self.start_ns < self.end_ns <= 2**64
+        ):
+            raise ValueError(
+                "expected a nonempty log-time window within unsigned 64-bit nanoseconds"
+            )
+
+
+def _indexed_positions(summary: Summary, channel_id: int, window: _Window) -> array[int]:
     positions = array("Q")
     offsets: set[int] = set()
     for chunk_index in summary.chunk_indexes:
@@ -328,12 +343,16 @@ def _indexed_positions(summary: Summary, channel_id: int) -> array[int]:
         if chunk_index.chunk_start_offset in offsets:
             raise McapMediaError("MCAP chunk index lists a chunk more than once")
         offsets.add(chunk_index.chunk_start_offset)
-        positions.extend((chunk_index.message_start_time, chunk_index.chunk_start_offset))
+        if (
+            chunk_index.message_end_time >= window.start_ns
+            and chunk_index.message_start_time < window.end_ns
+        ):
+            positions.extend((chunk_index.message_start_time, chunk_index.chunk_start_offset))
     return positions
 
 
 def _sequential_positions(
-    source: _BoundedRecordSource, channel_id: int, maximum_chunk_bytes: int
+    source: _BoundedRecordSource, channel_id: int, maximum_chunk_bytes: int, window: _Window
 ) -> array[int]:
     """Locate every chunk and top-level camera message without decompressing chunks.
 
@@ -352,9 +371,17 @@ def _sequential_positions(
         record = next(records, None)
         if record is None:
             return positions
-        if isinstance(record, Chunk):
+        if (
+            isinstance(record, Chunk)
+            and record.message_end_time >= window.start_ns
+            and record.message_start_time < window.end_ns
+        ):
             positions.extend((record.message_start_time, position))
-        elif isinstance(record, Message) and record.channel_id == channel_id:
+        elif (
+            isinstance(record, Message)
+            and record.channel_id == channel_id
+            and window.start_ns <= record.log_time < window.end_ns
+        ):
             positions.extend((record.log_time, position))
 
 
@@ -363,6 +390,7 @@ def _log_time_ordered(
     positions: array[int],
     channel_id: int,
     maximum_chunk_bytes: int,
+    window: _Window,
 ) -> Iterator[Message]:
     """Yield a channel's messages by log time, loading records in start-time order.
 
@@ -381,7 +409,11 @@ def _log_time_ordered(
             buffered_bytes -= len(message.data)
             yield message
         for record in _records_at(source, position, maximum_chunk_bytes):
-            if isinstance(record, Message) and record.channel_id == channel_id:
+            if (
+                isinstance(record, Message)
+                and record.channel_id == channel_id
+                and window.start_ns <= record.log_time < window.end_ns
+            ):
                 heapq.heappush(pending, (record.log_time, next(arrival), record))
                 buffered_bytes += len(record.data)
         if buffered_bytes > maximum_chunk_bytes:
@@ -395,17 +427,18 @@ def _camera_messages(
     summary: Summary,
     selected: CameraChannel,
     limits: CameraExportLimits,
+    window: _Window,
 ) -> Iterator[tuple[int, object]]:
     decoder = _camera_decoder(selected)
     maximum_frames = math.ceil(limits.maximum_duration_seconds * limits.maximum_frames_per_second)
     channel_id = selected.channel.id
     positions = (
-        _indexed_positions(summary, channel_id)
+        _indexed_positions(summary, channel_id, window)
         if summary.chunk_indexes
-        else _sequential_positions(source, channel_id, limits.maximum_chunk_bytes)
+        else _sequential_positions(source, channel_id, limits.maximum_chunk_bytes, window)
     )
     for frame_count, message in enumerate(
-        _log_time_ordered(source, positions, channel_id, limits.maximum_chunk_bytes), 1
+        _log_time_ordered(source, positions, channel_id, limits.maximum_chunk_bytes, window), 1
     ):
         if frame_count > maximum_frames:
             raise McapMediaError("camera frame count exceeds export limit")
@@ -418,34 +451,17 @@ def _frame_intervals(
     limits: CameraExportLimits,
 ) -> Iterator[CameraFrameInterval]:
     start_timestamp, previous_message = first_message
-    previous_timestamp = start_timestamp
-    previous_interval = 0
-    frame_count = 1
-    maximum_duration_ns = int(limits.maximum_duration_seconds * NANOSECONDS_PER_SECOND)
-    for timestamp, message in messages:
-        interval = timestamp - previous_timestamp
-        if interval <= 0:
-            raise McapMediaError("camera log times must be strictly increasing")
-        if timestamp - start_timestamp > maximum_duration_ns:
-            raise McapMediaError("camera duration exceeds the export limit")
-        frame_count += 1
-        yield CameraFrameInterval(previous_timestamp - start_timestamp, interval, previous_message)
-        previous_timestamp, previous_message, previous_interval = timestamp, message, interval
-    final_duration = previous_timestamp - start_timestamp + previous_interval
-    if previous_interval == 0:
-        raise McapMediaError("camera export requires at least two frames")
-    if not (
-        limits.minimum_duration_seconds * NANOSECONDS_PER_SECOND
-        <= final_duration
-        <= maximum_duration_ns
-    ):
+    # MCAP log times span at most an unsigned 64-bit nanosecond interval.
+    maximum_ns = int(min(limits.maximum_duration_seconds * NANOSECONDS_PER_SECOND, 2**64 - 1))
+    minimum_ns = limits.minimum_duration_seconds * NANOSECONDS_PER_SECOND
+    if minimum_ns > maximum_ns:
         raise McapMediaError("camera duration is outside the export limits")
-    # Log timestamps measure arrival time and can bunch together during capture.
-    # Bound sustained density while preserving those positive timestamp gaps.
-    if frame_count * NANOSECONDS_PER_SECOND > limits.maximum_frames_per_second * final_duration:
-        raise McapMediaError("average camera frame rate exceeds the export limit")
+    clock = NativeFrameClock(start_timestamp, maximum_ns)
+    for timestamp, message in messages:
+        yield CameraFrameInterval(*clock.advance(timestamp), previous_message)
+        previous_message = message
     yield CameraFrameInterval(
-        previous_timestamp - start_timestamp, previous_interval, previous_message
+        *clock.finish(math.ceil(minimum_ns), limits.maximum_frames_per_second), previous_message
     )
 
 
@@ -564,18 +580,12 @@ class _H264ParameterSets:
     picture: bytes
 
     @classmethod
-    def from_access_unit(cls, payload: bytes, previous: Self | None) -> Self:
-        sequence = previous.sequence if previous is not None else None
-        picture = previous.picture if previous is not None else None
-        nal_offsets = annex_b_nal_offsets_and_types(payload)
-        for index, (start_offset, nal_type) in enumerate(nal_offsets):
-            if nal_type not in (7, 8):
-                continue
-            end_offset = nal_offsets[index + 1][0] if index + 1 < len(nal_offsets) else len(payload)
-            if nal_type == 7:
-                sequence = payload[start_offset:end_offset]
-            else:
-                picture = payload[start_offset:end_offset]
+    def from_access_unit(cls, unit: InspectedPicture, previous: Self | None) -> Self:
+        sequence = unit.sequence_parameters
+        picture = unit.picture_parameters
+        if previous is not None:
+            sequence = sequence or previous.sequence
+            picture = picture or previous.picture
         if sequence is None or picture is None:
             raise McapMediaError("H.264 stream is missing its SPS or PPS")
         return cls(sequence, picture)
@@ -586,13 +596,11 @@ def _h264_packet(
 ) -> tuple[av.Packet, _H264ParameterSets, tuple[int, int] | None]:
     if _field(message, "format") != "h264":
         raise McapMediaError("compressed video must use the h264 format")
-    payload, coding = inspect_and_delimit_access_unit(_frame_bytes(message))
-    units = split_annex_b_stream(payload)
-    if coding.b_picture_count or len(units) != 1:
-        raise McapMediaError("expected one H.264 picture without B-frames per message")
+    unit = inspect_access_unit(_frame_bytes(message), for_remux=True)
+    payload = unit.data
     # Codec configuration persists across access units. Later IDRs may omit
     # SPS/PPS, and an SPS-only update must still pass our dimension limits.
-    parameter_sets = _H264ParameterSets.from_access_unit(payload, previous_parameter_sets)
+    parameter_sets = _H264ParameterSets.from_access_unit(unit, previous_parameter_sets)
     dimensions = None
     if parameter_sets != previous_parameter_sets:
         parser = av.CodecContext.create("h264", "r")
@@ -601,7 +609,7 @@ def _h264_packet(
         _require_dimensions(parser.width, parser.height, limits)
         dimensions = (parser.width, parser.height)
     packet = av.Packet(payload)
-    packet.is_keyframe = units[0].is_keyframe
+    packet.is_keyframe = unit.is_keyframe
     return packet, parameter_sets, dimensions
 
 
@@ -614,19 +622,12 @@ def _write_camera_video(
     stream: Stream | None = None
     parameter_sets: _H264ParameterSets | None = None
     source_dimensions: tuple[int, int] | None = None
-    duration_ns = 0
-    timestamp_ticks = 0
+    duration_millis = 0
     camera_kind = _CAMERA_KIND_BY_SCHEMA[channel.schema_name]
     for interval in intervals:
-        duration_ns = interval.timestamp_ns + interval.duration_ns
-        # Round each absolute endpoint once, then share it with the next PTS.
-        # Accumulating rounded intervals would drift on irregular camera timing.
-        end_timestamp_ticks = (
-            duration_ns + NANOSECONDS_PER_VIDEO_TICK // 2
-        ) // NANOSECONDS_PER_VIDEO_TICK
-        duration_ticks = end_timestamp_ticks - timestamp_ticks
-        if not 0 < duration_ticks <= MAXIMUM_VIDEO_INTERVAL_TICKS:
-            raise McapMediaError("camera frame interval is outside the MP4 timing range")
+        timestamp_ticks, duration_ticks, duration_millis = mp4_timing(
+            interval.timestamp_ns, interval.duration_ns
+        )
         if camera_kind is _CameraKind.H264:
             packet, parameter_sets, dimensions = _h264_packet(
                 interval.message, limits, parameter_sets
@@ -676,25 +677,28 @@ def _write_camera_video(
             packet = packets[0]
         packet.duration = duration_ticks
         output.mux(packet)
-        timestamp_ticks = end_timestamp_ticks
     if (
         isinstance(stream, VideoStream)
         and isinstance(stream.codec_context, VideoCodecContext)
         and stream.encode(None)
     ):
         raise McapMediaError("image encoder returned unexpected delayed frames")
-    return (duration_ns + 999_999) // 1_000_000
+    return duration_millis
 
 
 def _export_camera(
-    source_path: Path, output_path: Path, camera_topic: str | None, limits: CameraExportLimits
+    source_path: Path,
+    output_path: Path,
+    camera_topic: str | None,
+    limits: CameraExportLimits,
+    window: _Window,
 ) -> PreparedMcapVideo:
     with _BoundedRecordSource(io.FileIO(source_path), limits.maximum_chunk_bytes) as source:
         summary = SeekingReader(source, record_size_limit=limits.maximum_chunk_bytes).get_summary()
         if summary is None:
             raise McapMediaError("camera export requires an indexed MCAP file")
         channel = _select_camera(summary, camera_topic)
-        messages = _camera_messages(source, summary, channel, limits)
+        messages = _camera_messages(source, summary, channel, limits, window)
         first_message = next(messages, None)
         if first_message is None:
             raise McapMediaError(f"selected camera {channel.topic!r} has no frames")
@@ -722,9 +726,13 @@ def export_mcap_camera(
     *,
     camera_topic: str | None = None,
     limits: CameraExportLimits = _DEFAULT_EXPORT_LIMITS,
+    start_ns: int = 0,
+    end_ns: int = 2**64,
 ) -> PreparedMcapVideo:
     """Export a selected camera without modifying source or existing destination.
 
+    Select MCAP log times in [start_ns, end_ns). The first selected H.264 frame
+    must be a configured keyframe. No frames outside the window are included.
     PTS are MCAP log times relative to the first selected frame, rounded to the
     nearest microsecond. The last frame repeats the preceding positive interval.
     Requires at least two frames with distinct rounded times and gaps no larger
@@ -733,6 +741,7 @@ def export_mcap_camera(
     H.264. The returned :class:`PreparedMcapVideo` reports the selected topic and
     original first log timestamp.
     """
+    window = _Window(start_ns, end_ns)
     source_path = source_path.resolve(strict=True)
     if not source_path.is_file() or source_path.stat().st_size == 0:
         raise McapMediaError("MCAP source must be a nonempty local file")
@@ -742,7 +751,7 @@ def export_mcap_camera(
     with tempfile.TemporaryDirectory(dir=output_path.parent, prefix=".camera-export-") as directory:
         staged_path = Path(directory) / "video.mp4"
         try:
-            result = _export_camera(source_path, staged_path, camera_topic, limits)
+            result = _export_camera(source_path, staged_path, camera_topic, limits, window)
         except (McapError, StructError) as error:
             raise McapMediaError(f"Invalid MCAP recording: {error}") from error
         except McapMediaError:
