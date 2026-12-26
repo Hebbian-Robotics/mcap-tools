@@ -66,7 +66,9 @@ coding scan. Neither operation re-encodes video.
 The exporter reads Foxglove video/image and ROS 2 camera messages encoded as JSON,
 protobuf or CDR. Choose an exact topic when the file declares multiple cameras.
 For the two bundled `CompressedVideo` schemas, it uses `CompressedVideoCodec`.
-Other schemas use the decoders for their message encodings.
+Rust reads, checks and orders MCAP messages and computes frame timing in
+batches while PyO3 releases the GIL. Python adapts other schemas through JSON,
+protobuf and ROS 2 decoders and uses PyAV for codec and MP4 operations.
 
 | Input | Output behavior |
 | --- | --- |

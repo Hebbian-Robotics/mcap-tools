@@ -1,4 +1,4 @@
-# hebbian-mcap: grouped MCAP writing for Rust
+# Reading and writing MCAP in Rust
 
 Write standard, indexed MCAP recordings with independently buffered channel
 groups. Keep camera video separate from robot state and other telemetry so
@@ -29,6 +29,20 @@ and frame timing, and `lz4` for LZ4 compression in the re-exported `mcap` API.
 For a writer-only
 dependency, set `default-features = false`. Zstd and uncompressed output remain
 available. Enable `messages` or `lz4` individually if you need those capabilities.
+
+## Read a channel in log-time order
+
+Enable the optional `reader` feature for bounded, seekable reads. It enables
+`messages` and supports uncompressed, LZ4 and Zstd chunks. Open a file with
+`reader::Recording::open(path, maximum_chunk_bytes)` and select a channel ID
+from `summary().channels`. Call `channel(id, first_ns..=last_ns)` with inclusive
+log times. Each `next_message()?` returns the original message header and payload
+until the selected range ends. The file must have a summary. If it has no chunk
+indexes, the reader scans the data section for record positions.
+
+For video export, `reader::camera::CameraReader` selects a camera topic and
+returns batches of frames with MP4 timestamps and durations. The Python adapter
+translates its exclusive end time into the final included nanosecond.
 
 Maintained by Hebbian Robotics under Apache-2.0. This is an independent project,
 not an official Foxglove product.

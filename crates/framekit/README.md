@@ -20,6 +20,10 @@ assert_eq!(last.mp4_timing()?, (40_000, 40_000, 80));
   Prepend `repair_prefix()` to the original bytes to provide a missing
   delimiter. Call `validate_for_remux()` to reject misplaced delimiters,
   multiple units and B-pictures.
+- Use `h264::access_units::RemuxState` to track SPS and PPS changes for a
+  stream that starts on a configured keyframe.
+- Use `image::compressed_layout` to check PNG and JPEG dimensions before
+  decoding. Use `image::raw_layout` to validate pixel format, stride and size.
 - Use `h264::PictureCodingScanner` with whole NAL units in decode order.
   It reads the first two slice fields to count picture starts and B-picture
   runs. It does not validate the full H.264 syntax or decode pixels.

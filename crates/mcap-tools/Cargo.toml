@@ -14,8 +14,12 @@ readme = "README.md"
 default = ["messages", "lz4"]
 messages = ["dep:framekit", "dep:prost", "dep:prost-types", "dep:thiserror"]
 lz4 = ["mcap/lz4"]
+reader = ["messages", "dep:crc32fast", "dep:lz4", "dep:zstd"]
 
 [dependencies]
+crc32fast = { version = "1", optional = true }
+lz4 = { version = "1", optional = true }
+zstd = { version = "0.14", optional = true }
 framekit = { path = "../framekit", optional = true }
 mcap = { version = "=0.26.0", default-features = false, features = ["zstd"] }
 prost = { version = "0.14", optional = true }

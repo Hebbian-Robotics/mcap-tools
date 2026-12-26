@@ -6,3 +6,6 @@ pub mod messages;
 mod writer;
 pub use mcap;
 pub use writer::{GroupedWriter, WriterOptions};
+
+#[cfg(feature = "reader")]
+pub mod reader;

@@ -193,11 +193,14 @@ dependencies = [
 name = "hebbian-mcap"
 version = "0.1.3"
 dependencies = [
+ "crc32fast",
  "framekit",
+ "lz4",
  "mcap",
  "prost",
  "prost-types",
  "thiserror",
+ "zstd",
 ]
 
 [[package]]

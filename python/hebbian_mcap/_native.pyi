@@ -1,5 +1,6 @@
 from collections.abc import Iterable
-from typing import IO, final
+from pathlib import Path
+from typing import IO, Literal, final
 
 class NativeWriter:
     def __init__(
@@ -98,3 +99,40 @@ class NativeFrameClock:
 def inspect_access_unit(access_unit: bytes, *, for_remux: bool = False) -> InspectedPicture: ...
 def split_annex_b_stream(stream: bytes) -> list[tuple[bytes, bool, bool]]: ...
 def mp4_timing(timestamp_ns: int, duration_ns: int) -> tuple[int, int, int]: ...
+
+MAXIMUM_FRAME_BYTES: int
+
+class NativeCameraReader:
+    def __init__(
+        self,
+        path: Path,
+        topic: str | None,
+        start_ns: int,
+        last_ns: int,
+        maximum_chunk_bytes: int,
+        maximum_frames: int,
+        minimum_duration_ns: int,
+        maximum_duration_ns: int,
+        maximum_fps: float,
+    ) -> None: ...
+    topic: str
+    start_timestamp_ns: int
+    elementary_video: bool
+    message_encoding: str
+    schema: tuple[int, str, str, bytes]
+    def next_batch(self) -> list[tuple[int, int, int, bytes]]: ...
+
+def compressed_layout(
+    data: bytes, format: str, maximum_pixels: int
+) -> tuple[Literal["mjpeg", "png"], int]: ...
+def raw_layout(
+    encoding: str, width: int, height: int, step: int, size: int, maximum_pixels: int
+) -> tuple[str, int]: ...
+def check_dimensions(width: int, height: int, maximum_pixels: int) -> None: ...
+
+class NativeRemuxState:
+    def prepare(self, access_unit: bytes) -> tuple[bytes, bool, bytes | None]: ...
+
+VIDEO_SCHEMAS: list[str]
+COMPRESSED_IMAGE_SCHEMAS: list[str]
+RAW_IMAGE_SCHEMAS: list[str]
