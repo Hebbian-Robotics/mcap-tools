@@ -1,7 +1,7 @@
 """Grouped MCAP writer backed by the shared Rust implementation."""
 
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -165,6 +165,15 @@ class GroupedMcapWriter:
             log_time if publish_time is None else publish_time,
             sequence,
         )
+
+    def write_merged(self, messages: Iterable[tuple[ChannelId, int, bytes, int, int]]) -> None:
+        """Write one batch in stable (log time, topic) order.
+
+        Pass (channel, log time, data, publish time, sequence) entries on a
+        common clock. The native writer buffers the batch before writing.
+        """
+        self._raise_if_not_active("merge messages")
+        self._native.write_merged(messages)
 
     def add_metadata(self, name: str, data: dict[str, str]) -> None:
         self._raise_if_not_active("add metadata")

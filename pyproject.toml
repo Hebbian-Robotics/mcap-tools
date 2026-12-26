@@ -103,6 +103,9 @@ forbidden_modules = [
 name = "H264 parsing is independent of file and video adapters"
 type = "forbidden"
 source_modules = ["hebbian_mcap.h264"]
+# Grimp resolves the compiled _native extension to its parent package.
+# Keep direct imports of _writer and video adapters forbidden.
+ignore_imports = ["hebbian_mcap.h264 -> hebbian_mcap"]
 forbidden_modules = [
     "hebbian_mcap.video", "hebbian_mcap._writer", "hebbian_mcap.cli",
     "av", "numpy", "mcap", "mcap_protobuf", "mcap_ros2", "subprocess", "socket",

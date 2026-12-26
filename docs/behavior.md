@@ -42,6 +42,25 @@ it from the channel's `message_encoding` and its schema's encoding, name and dat
   fields outside the standard schema, and keeps a CDR message's byte order.
 - A protobuf message without a timestamp decodes to no timestamp.
 
+## H.264 picture inspection
+
+Use `hebbian_mcap.h264.PictureCodingScanner.update(access_unit)` once per
+complete Annex B access unit, in decode order. Call `result()` at any time
+for a snapshot of picture count, B-picture count, longest B-picture run and
+trailing B-picture count. Start a new scanner for each independent stream.
+
+The Rust scanner retains counters only. It groups slices by
+`first_mb_in_slice == 0` and counts a picture as B if any slice is B.
+It reads just the first two slice fields and does not validate the full
+bitstream. Invalid slice headers raise `ValueError` and leave the previous
+result intact. Arbitrary byte chunks that split NAL units are unsupported.
+
+Use `split_annex_b_stream` when a stream already has access-unit delimiters.
+Leading parameter sets stay with the first picture. Use
+`inspect_and_delimit_access_unit` when the caller knows the picture boundary.
+It returns the original bytes with a missing delimiter prepended, plus the
+coding scan. Neither operation re-encodes video.
+
 ## Video export
 
 The exporter reads Foxglove video/image and ROS 2 camera messages encoded as JSON,
@@ -55,8 +74,17 @@ Other schemas use the decoders for their message encodings.
 | Supported raw RGB/gray or JPEG/PNG images | Encode lossless RGB H.264 |
 | Resolution changes or fewer than two frames | Reject the export |
 
-Log-time gaps are preserved to microsecond precision. The final frame uses the
-preceding frame interval. Failed exports preserve the source and existing output.
+Optional `start_ns` and `end_ns` select a half-open range of absolute MCAP
+log times. The reader skips unrelated indexed chunks and filters messages
+inside overlapping chunks before decoding or counting frames. No implicit
+keyframe preroll is added. The first selected H.264 frame must carry an IDR
+and SPS/PPS. A range with no frames or just one frame cannot be exported.
+
+The Rust clock rounds timestamps relative to the first capture to the nearest
+microsecond. Each frame ends at the next rounded timestamp, so rounding errors
+do not accumulate. The final frame repeats the preceding nanosecond interval.
+The exporter rejects non-increasing timestamps and gaps that round to zero
+or exceed 2,147,483,647 ticks. Failed exports preserve the source and existing output.
 
 `CameraExportLimits` bounds dimensions, duration and average frame rate.
 JPEG and PNG dimensions are read from their headers and checked before decoding,
@@ -76,3 +104,12 @@ must provide process isolation.
 
 For schema fields and H.264 packet requirements, see the official
 [Foxglove video schema](https://docs.foxglove.dev/docs/sdk/schemas/compressed-video).
+
+## Merge messages from several streams
+
+`GroupedMcapWriter.write_merged` takes one iterable of
+`(channel_id, log_time, data, publish_time, sequence)` entries. Register
+destination channels and align clocks before calling it. Rust buffers one
+call, orders messages by log time and topic, and keeps input order for
+ties. Chunks remain grouped by channel group. Multiple calls sort their
+own batches independently. The method preserves gaps and repeated samples.

@@ -446,3 +446,30 @@ def test_relative_output_path_stays_in_the_original_directory(
             b'{"position": 1}'
         ]
     assert not (other_directory / "recording.mcap").exists()
+
+
+def test_merge_preserves_payloads_sequences_and_stable_topic_order(tmp_path: Path) -> None:
+    output = tmp_path / "combined.mcap"
+    with GroupedMcapWriter(output) as writer:
+        later = writer.register_channel("/z", "binary", NO_SCHEMA_ID, group=STATE_GROUP)
+        earlier = writer.register_channel("/a", "binary", NO_SCHEMA_ID, group=STATE_GROUP)
+        writer.write_merged(
+            iter(
+                [
+                    (later, 8, b"end", 7, 12),
+                    (later, 5, b"last", 4, 4),
+                    (earlier, 5, b"first", 3, 9),
+                    (earlier, 5, b"second", 4, 1),
+                ]
+            )
+        )
+    with output.open("rb") as stream:
+        assert [
+            (channel.topic, message.log_time, message.data, message.publish_time, message.sequence)
+            for _, channel, message in make_reader(stream).iter_messages(log_time_order=False)
+        ] == [
+            ("/a", 5, b"first", 3, 9),
+            ("/a", 5, b"second", 4, 1),
+            ("/z", 5, b"last", 4, 4),
+            ("/z", 8, b"end", 7, 12),
+        ]

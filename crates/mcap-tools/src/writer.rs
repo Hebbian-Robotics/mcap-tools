@@ -169,6 +169,7 @@ impl ChunkBuffers {
 struct ActiveWriter<W: Write + Seek> {
     archive: Writer<W>,
     buffers: ChunkBuffers,
+    topics: BTreeMap<u16, String>,
 }
 
 enum WriterState<W: Write + Seek> {
@@ -207,6 +208,7 @@ impl<W: Write + Seek> GroupedWriter<W> {
         Ok(Self {
             state: WriterState::Active(Box::new(ActiveWriter {
                 archive: writer,
+                topics: BTreeMap::new(),
                 buffers,
             })),
         })
@@ -270,6 +272,7 @@ impl<W: Write + Seek> GroupedWriter<W> {
                 .archive
                 .add_channel_with_id(channel_id, schema_id, topic, encoding, metadata)?;
             writer.buffers.register_channel(channel_id, group);
+            writer.topics.insert(channel_id, topic.to_owned());
             Ok(channel_id)
         })
     }
@@ -282,6 +285,32 @@ impl<W: Write + Seek> GroupedWriter<W> {
             }
             Ok(())
         })
+    }
+
+    /// Merge a complete batch by log time and topic, keeping input order on ties.
+    /// The caller owns clock alignment and maps sources to registered output channels.
+    pub fn write_merged<T: AsRef<[u8]>>(
+        &mut self,
+        mut messages: Vec<(MessageHeader, T)>,
+    ) -> McapResult<()> {
+        let topics = &self.active()?.topics;
+        for (header, _) in &messages {
+            if !topics.contains_key(&header.channel_id) {
+                return Err(McapError::UnknownChannel(
+                    header.sequence,
+                    header.channel_id,
+                ));
+            }
+        }
+        messages.sort_by(|(left, _), (right, _)| {
+            left.log_time
+                .cmp(&right.log_time)
+                .then_with(|| topics[&left.channel_id].cmp(&topics[&right.channel_id]))
+        });
+        for (header, payload) in messages {
+            self.write_message(header, payload.as_ref())?;
+        }
+        Ok(())
     }
 
     fn write_chunk(archive: &mut Writer<W>, chunk: PendingChunk) -> McapResult<()> {
