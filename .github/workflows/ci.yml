@@ -21,6 +21,8 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      light_runner: ${{ steps.select_runners.outputs.light_runner }}
+      compile_runner: ${{ steps.select_runners.outputs.compile_runner }}
       code: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.code == 'true' }}
       browser: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.browser == 'true' }}
       docs: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.docs == 'true' }}
@@ -28,6 +30,33 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Select Linux runners
+        id: select_runners
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
+          BASE_REPO_ID: ${{ github.event.pull_request.base.repo.id }}
+          AUTHOR_ASSOCIATION: ${{ github.event.pull_request.author_association }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          trusted=false
+          if [[ "$EVENT_NAME" != pull_request ]]; then
+            trusted=true
+          elif [[ "$HEAD_REPO_ID" == "$BASE_REPO_ID" ]]; then
+            if [[ "$ACTOR" == "dependabot[bot]" ]]; then
+              trusted=true
+            elif [[ "$ACTOR" != *\[bot\] ]] &&
+                 [[ "$AUTHOR_ASSOCIATION" =~ ^(OWNER|MEMBER|COLLABORATOR)$ ]]; then
+              trusted=true
+            fi
+          fi
+          light_runner=ubuntu-latest
+          compile_runner=ubuntu-latest
+          if [[ "$trusted" == true ]]; then
+            light_runner=jog
+            compile_runner=jog-4vcpu
+          fi
+          printf 'light_runner=%s\ncompile_runner=%s\n' "$light_runner" "$compile_runner" >> "$GITHUB_OUTPUT"
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
@@ -61,7 +90,7 @@ jobs:
   docs:
     needs: changes
     if: needs.changes.outputs.docs == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.changes.outputs.light_runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -73,7 +102,7 @@ jobs:
   rust-checks:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.changes.outputs.compile_runner }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -123,7 +152,8 @@ jobs:
           - ubuntu-latest
           - ${{ inputs.apple_silicon && 'macos-latest' || 'macos-15-intel' }}
           - windows-latest
-    runs-on: ${{ matrix.os }}
+    # Jog only runs Ubuntu; macOS and Windows stay on GitHub-hosted runners.
+    runs-on: ${{ (matrix.os == 'ubuntu-latest' && needs.changes.outputs.compile_runner) || matrix.os }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -185,7 +215,7 @@ jobs:
   browser:
     needs: changes
     if: needs.changes.outputs.browser == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.changes.outputs.compile_runner }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -205,7 +235,7 @@ jobs:
     name: CI gate
     if: ${{ always() }}
     needs: [changes, docs, rust-checks, native, browser]
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.changes.outputs.light_runner || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Require successful CI
