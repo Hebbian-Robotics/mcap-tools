@@ -1,34 +1,51 @@
-from collections.abc import Iterable
-from typing import IO, final
+from collections.abc import Callable, Iterable
+from pathlib import Path
+from types import TracebackType
+from typing import IO, Literal, Self, final
+
+from ._writer import ChannelId, SchemaId
 
 class NativeWriter:
-    def __init__(
-        self,
-        output: IO[bytes],
+    def __new__(
+        cls,
+        output: str | IO[bytes],
         chunk_size: int,
         chunk_size_by_group: dict[str, int],
         compression: str,
         library: str,
-    ) -> None: ...
-    def register_schema(self, name: str, encoding: str, data: bytes) -> int: ...
+    ) -> Self: ...
+    def register_schema(self, name: str, encoding: str, data: bytes) -> SchemaId: ...
     def register_channel(
         self,
         topic: str,
         message_encoding: str,
-        schema_id: int,
+        schema_id: SchemaId,
+        *,
         group: str,
-        metadata: dict[str, str],
-    ) -> int: ...
+        metadata: dict[str, str] | None = None,
+    ) -> ChannelId: ...
     def write_message(
-        self, channel_id: int, log_time: int, data: bytes, publish_time: int, sequence: int
+        self,
+        channel_id: ChannelId,
+        log_time: int,
+        data: bytes,
+        publish_time: int | None = None,
+        sequence: int = 0,
     ) -> None: ...
-    def write_merged(self, messages: Iterable[tuple[int, int, bytes, int, int]]) -> None: ...
-    def add_metadata(self, name: str, metadata: dict[str, str]) -> None: ...
+    def write_merged(self, messages: Iterable[tuple[ChannelId, int, bytes, int, int]]) -> None: ...
+    def add_metadata(self, name: str, data: dict[str, str]) -> None: ...
     def add_attachment(
-        self, name: str, media_type: str, data: bytes, log_time: int, create_time: int
+        self, name: str, media_type: str, data: bytes, *, log_time: int = 0, create_time: int = 0
     ) -> None: ...
     def finish(self) -> None: ...
     def abort(self) -> None: ...
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None: ...
 
 COMPRESSED_VIDEO_SCHEMA: bytes
 COMPRESSED_VIDEO_SCHEMA_NAME: str
@@ -74,6 +91,14 @@ def encode_joint_state(
 ) -> bytes: ...
 
 class NativePictureCodingScanner:
+    def __init__(
+        self,
+        picture_count: int = 0,
+        b_picture_count: int = 0,
+        reorder_depth: int = 0,
+        trailing_b_pictures: int = 0,
+        preceding_b_run: int = 0,
+    ) -> None: ...
     def update(self, access_unit: bytes) -> None: ...
     def result(self) -> tuple[int, int, int, int]: ...
 
@@ -98,3 +123,33 @@ class NativeFrameClock:
 def inspect_access_unit(access_unit: bytes, *, for_remux: bool = False) -> InspectedPicture: ...
 def split_annex_b_stream(stream: bytes) -> list[tuple[bytes, bool, bool]]: ...
 def mp4_timing(timestamp_ns: int, duration_ns: int) -> tuple[int, int, int]: ...
+
+MAXIMUM_FRAME_BYTES: int
+
+def export_camera(
+    source: Path,
+    output: Path,
+    topic: str | None,
+    start_ns: int,
+    last_ns: int,
+    maximum_chunk_bytes: int,
+    maximum_pixels: int,
+    minimum_seconds: float,
+    maximum_seconds: float,
+    maximum_fps: float,
+    backend_factory: Callable[[Path, tuple[str, int, str, str, bytes] | None], object],
+) -> tuple[int, str, int]: ...
+def compressed_layout(
+    data: bytes, format: str, maximum_pixels: int
+) -> tuple[Literal["mjpeg", "png"], int]: ...
+def raw_layout(
+    encoding: str, width: int, height: int, step: int, size: int, maximum_pixels: int
+) -> tuple[str, int]: ...
+def check_dimensions(width: int, height: int, maximum_pixels: int) -> None: ...
+
+class NativeRemuxState:
+    def prepare(self, access_unit: bytes) -> tuple[bytes, bool, bytes | None]: ...
+
+VIDEO_SCHEMAS: list[str]
+COMPRESSED_IMAGE_SCHEMAS: list[str]
+RAW_IMAGE_SCHEMAS: list[str]

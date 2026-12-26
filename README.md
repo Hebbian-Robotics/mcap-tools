@@ -5,8 +5,8 @@
 
 Write standard MCAP recordings with separate chunk groups for video and telemetry,
 encode and decode ROS 2/Foxglove messages, and export camera topics from MCAP to MP4.
-Python and Rust share the official Rust MCAP writer through a small grouping
-layer. Maintained by Hebbian Robotics; this is an independent Foxglove-compatible
+The Rust core handles grouped writing, time-windowed reading and frame timing.
+Python calls it through PyO3 and uses PyAV to produce MP4 files. Maintained by Hebbian Robotics; this is an independent Foxglove-compatible
 project, not an official Foxglove product.
 
 ## Install

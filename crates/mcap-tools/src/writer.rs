@@ -214,6 +214,13 @@ impl<W: Write + Seek> GroupedWriter<W> {
         })
     }
 
+    /// A failed archive cannot accept more writes. Input validation errors
+    /// that leave the archive usable do not count as failures.
+    #[must_use]
+    pub fn is_failed(&self) -> bool {
+        matches!(self.state, WriterState::Failed)
+    }
+
     fn active(&mut self) -> McapResult<&mut ActiveWriter<W>> {
         match &mut self.state {
             WriterState::Active(writer) => Ok(writer),

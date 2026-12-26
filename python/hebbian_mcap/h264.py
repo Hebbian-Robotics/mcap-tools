@@ -1,6 +1,7 @@
 """H.264 Annex B inspection and lossless access-unit delimiter repair."""
 
 from dataclasses import dataclass
+from typing import Self
 
 from hebbian_mcap import _native
 from hebbian_mcap._native import annex_b_nal_offsets_and_types as annex_b_nal_offsets_and_types
@@ -54,8 +55,28 @@ class PictureCodingScan:
 class PictureCodingScanner:
     """Accumulate complete Annex B access units without retaining their payloads."""
 
-    def __init__(self) -> None:
-        self._scanner = _native.NativePictureCodingScanner()
+    def __init__(
+        self,
+        picture_count: int = 0,
+        b_picture_count: int = 0,
+        reorder_depth: int = 0,
+        trailing_b_pictures: int = 0,
+        *,
+        _preceding_b_run: int | None = None,
+    ) -> None:
+        preceding = (
+            max(0, trailing_b_pictures - 1) if _preceding_b_run is None else _preceding_b_run
+        )
+        self._scanner = _native.NativePictureCodingScanner(
+            picture_count, b_picture_count, reorder_depth, trailing_b_pictures, preceding
+        )
+
+    def __copy__(self) -> Self:
+        from copy import copy
+
+        clone = type(self).__new__(type(self))
+        clone._scanner = copy(self._scanner)
+        return clone
 
     @property
     def picture_count(self) -> int:

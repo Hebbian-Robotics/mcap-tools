@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import math
 import re
@@ -941,3 +942,56 @@ def test_invalid_or_empty_window_publishes_nothing(tmp_path: Path) -> None:
     with pytest.raises(McapMediaError, match="no frames"):
         export_mcap_camera(source, output, end_ns=CAMERA_START_NS)
     assert not output.exists()
+
+
+def test_camera_export_rejects_corruption_before_publishing(tmp_path: Path) -> None:
+    source = tmp_path / "corrupt.mcap"
+    # Change a single pixel without changing the record layout or its stored CRC.
+    _write_single_chunk_mcap(source, "", lambda records: records.replace(b"[0, ", b"[1, ", 1))
+    destination = tmp_path / "video.mp4"
+    with pytest.raises(McapMediaError, match="CRC mismatch"):
+        export_mcap_camera(source, destination)
+    assert not destination.exists()
+
+
+def test_long_sequence_preserves_every_frame_and_gap_across_chunks(tmp_path: Path) -> None:
+    source = tmp_path / "long.mcap"
+    timestamps = [index * 40_000_000 + index**2 * 1000 for index in range(73)]
+    _write_image_mcap(
+        source,
+        [(timestamps[index], _raw_image(index)) for index in reversed(range(len(timestamps)))],
+        chunk_size=9000,
+        compression=CompressionType.LZ4,
+    )
+    result = export_mcap_camera(source, tmp_path / "video.mp4", limits=LIMITS)
+    with av.open(result.video_path) as video:
+        frames = list(video.decode(video=0))
+    assert [frame.pts for frame in frames] == [timestamp // 1000 for timestamp in timestamps]
+    assert [int(frame.to_ndarray(format="rgb24")[0, 0, 0]) for frame in frames] == list(range(73))
+
+
+def test_zstd_window_limit_applies_even_after_an_empty_frame(tmp_path: Path) -> None:
+    source = tmp_path / "large-window.mcap"
+
+    # Stored and expanded sizes fit. Only the second frame's decoder window exceeds the limit.
+    def compress(records: bytes) -> bytes:
+        frame = zstandard.ZstdCompressor(write_content_size=False).compress(records)
+        assert len(records) < 5000 < zstandard.get_frame_parameters(frame).window_size
+        return zstandard.ZstdCompressor().compress(b"") + frame
+
+    _write_single_chunk_mcap(source, "zstd", compress)
+    with pytest.raises(McapMediaError, match="zstd window exceeds"):
+        export_mcap_camera(
+            source, tmp_path / "camera.mp4", limits=replace(LIMITS, maximum_chunk_bytes=5000)
+        )
+
+
+def test_base64_images_skip_row_padding_without_changing_pixels(tmp_path: Path) -> None:
+    source = tmp_path / "padded.mcap"
+    expected = np.arange(16 * 16 * 3, dtype=np.uint8).reshape(16, 16, 3)
+    padded = b"".join(row.tobytes() + b"padding" for row in expected)
+    message = {**_raw_image(), "step": 55, "data": base64.b64encode(padded).decode("ascii")}
+    _write_image_mcap(source, [(offset, message) for offset in FRAME_TIMES_NS])
+    result = export_mcap_camera(source, tmp_path / "padded.mp4")
+    for frame in _read_timed_frames(result.video_path):
+        np.testing.assert_array_equal(frame.to_ndarray(format="rgb24"), expected)

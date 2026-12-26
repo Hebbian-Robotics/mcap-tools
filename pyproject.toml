@@ -18,7 +18,7 @@ readme = "README.md"
 authors = [{ name = "Hebbian Robotics" }]
 
 [project.optional-dependencies]
-video = ["av>=19.0.2", "lz4>=4.3.2", "numpy>=2.5.5", "mcap>=1.4.0", "mcap-protobuf-support>=0.5.4", "mcap-ros2-support>=0.5.7", "zstandard>=0.21.0"]
+video = ["av>=19.0.2", "numpy>=2.5.5", "mcap>=1.4.0", "mcap-protobuf-support>=0.5.4", "mcap-ros2-support>=0.5.7"]
 
 [project.scripts]
 mcap-export = "hebbian_mcap.cli:main"

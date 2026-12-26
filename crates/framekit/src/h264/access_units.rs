@@ -22,6 +22,10 @@ pub enum AccessUnitError {
     PictureCount(usize),
     #[error("expected one H.264 picture without B-frames per message")]
     UnsupportedRemux,
+    #[error("H.264 stream is missing its SPS or PPS")]
+    MissingConfiguration,
+    #[error("H.264 recording must start with a configured keyframe")]
+    MissingKeyframe,
     #[error(transparent)]
     InvalidSlice(#[from] ScanError),
 }
@@ -42,6 +46,42 @@ impl<'a> AccessUnit<'a> {
             8 => self.picture_parameters = Some(nal),
             _ => {}
         }
+    }
+}
+
+/// Track SPS and PPS independently because either can change between pictures.
+#[derive(Default)]
+pub struct RemuxState {
+    sequence: Vec<u8>,
+    picture: Vec<u8>,
+}
+
+impl RemuxState {
+    /// Return the complete decoder configuration only when dimensions need rechecking.
+    pub fn update(
+        &mut self,
+        picture: &InspectedPicture<'_>,
+    ) -> Result<Option<Vec<u8>>, AccessUnitError> {
+        picture.validate_for_remux()?;
+        let sequence = picture.unit.sequence_parameters.unwrap_or(&self.sequence);
+        let parameters = picture.unit.picture_parameters.unwrap_or(&self.picture);
+        if sequence.is_empty() || parameters.is_empty() {
+            return Err(AccessUnitError::MissingConfiguration);
+        }
+        if self.sequence.is_empty() && !picture.unit.is_keyframe {
+            return Err(AccessUnitError::MissingKeyframe);
+        }
+        if sequence == self.sequence && parameters == self.picture {
+            return Ok(None);
+        }
+        let configuration = [sequence, parameters].concat();
+        if let Some(sequence) = picture.unit.sequence_parameters {
+            self.sequence = sequence.to_vec();
+        }
+        if let Some(parameters) = picture.unit.picture_parameters {
+            self.picture = parameters.to_vec();
+        }
+        Ok(Some(configuration))
     }
 }
 

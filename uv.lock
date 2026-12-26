@@ -154,12 +154,10 @@ source = { editable = "." }
 [package.optional-dependencies]
 video = [
     { name = "av" },
-    { name = "lz4" },
     { name = "mcap" },
     { name = "mcap-protobuf-support" },
     { name = "mcap-ros2-support" },
     { name = "numpy" },
-    { name = "zstandard" },
 ]
 
 [package.dev-dependencies]
@@ -182,12 +180,10 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "av", marker = "extra == 'video'", specifier = ">=19.0.2" },
-    { name = "lz4", marker = "extra == 'video'", specifier = ">=4.3.2" },
     { name = "mcap", marker = "extra == 'video'", specifier = ">=1.4.0" },
     { name = "mcap-protobuf-support", marker = "extra == 'video'", specifier = ">=0.5.4" },
     { name = "mcap-ros2-support", marker = "extra == 'video'", specifier = ">=0.5.7" },
     { name = "numpy", marker = "extra == 'video'", specifier = ">=2.5.5" },
-    { name = "zstandard", marker = "extra == 'video'", specifier = ">=0.21.0" },
 ]
 provides-extras = ["video"]
 

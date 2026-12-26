@@ -189,3 +189,20 @@ def test_excerpt_can_count_picture_starts_without_classifying_an_orphan_slice() 
     assert count_h264_pictures(excerpt) == 1
     with pytest.raises(ValueError, match="before any picture starts"):
         scan_picture_coding_types(excerpt)
+
+
+def test_scanner_snapshots_resume_independently_mid_picture() -> None:
+    import copy
+    import pickle
+
+    scanner = PictureCodingScanner()
+    prefix = b"\x00\x00\x01\x41"
+    scanner.update(prefix + _slice_header_rbsp(0, 1) + prefix + _slice_header_rbsp(0, 0))
+    for restored in (
+        copy.copy(scanner),
+        copy.deepcopy(scanner),
+        pickle.loads(pickle.dumps(scanner)),
+    ):
+        restored.update(prefix + _slice_header_rbsp(1, 6))
+        assert restored.result() == PictureCodingScan(2, 2, 2, 2)
+        assert scanner.result() == PictureCodingScan(2, 1, 1, 0)

@@ -5,13 +5,17 @@ on `memchr` and `thiserror` and accepts borrowed Annex B bytes and unsigned
 nanosecond timestamps. It can be built independently of the parent workspace.
 
 ```rust
-use framekit::video_timing::FrameClock;
+use framekit::video_timing::{FrameClock, Milliseconds, Mp4Ticks, Nanoseconds};
 
-let mut clock = FrameClock::new(1_000_000_000, 10_000_000_000);
-let first = clock.advance(1_040_000_000)?;
-assert_eq!(first.mp4_timing()?, (0, 40_000, 40));
-let last = clock.finish(1, 60.0)?;
-assert_eq!(last.mp4_timing()?, (40_000, 40_000, 80));
+let mut clock = FrameClock::new(Nanoseconds(1_000_000_000), Nanoseconds(10_000_000_000));
+let first = clock.advance(Nanoseconds(1_040_000_000))?.mp4_timing()?;
+assert_eq!(first.pts, Mp4Ticks(0));
+assert_eq!(first.duration, Mp4Ticks(40_000));
+assert_eq!(first.elapsed, Milliseconds(40));
+let last = clock.finish(Nanoseconds(1), 60.0)?.mp4_timing()?;
+assert_eq!(last.pts, Mp4Ticks(40_000));
+assert_eq!(last.duration, Mp4Ticks(40_000));
+assert_eq!(last.elapsed, Milliseconds(80));
 # Ok::<(), framekit::video_timing::TimingError>(())
 ```
 
@@ -20,6 +24,10 @@ assert_eq!(last.mp4_timing()?, (40_000, 40_000, 80));
   Prepend `repair_prefix()` to the original bytes to provide a missing
   delimiter. Call `validate_for_remux()` to reject misplaced delimiters,
   multiple units and B-pictures.
+- Use `h264::access_units::RemuxState` to track SPS and PPS changes for a
+  stream that starts on a configured keyframe.
+- Use `image::compressed_layout` to check PNG and JPEG dimensions before
+  decoding. Use `image::raw_layout` to validate pixel format, stride and size.
 - Use `h264::PictureCodingScanner` with whole NAL units in decode order.
   It reads the first two slice fields to count picture starts and B-picture
   runs. It does not validate the full H.264 syntax or decode pixels.

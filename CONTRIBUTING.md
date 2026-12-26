@@ -13,7 +13,7 @@ cargo machete --with-metadata --skip-target-dir
 cargo deny --manifest-path crates/mcap-tools/Cargo.toml --config crates/mcap-tools/deny.toml --all-features --exclude-dev --locked check bans
 cargo fmt
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test
+cargo test --all-features --locked
 uv run ruff check --fix
 uv run ruff format
 uv run ty check
@@ -23,8 +23,8 @@ uv run pytest
 
 Use typed public APIs and descriptive names. Test observable results with real
 MCAP readers. The Rust writer owns grouping; upstream MCAP owns serialization.
-Python adapts streams and atomic path publication rather than duplicating the
-file format. Keep the package independent of its consumers.
+Keep path output and export sequencing in Rust. Python adapts caller-owned
+streams, dynamic schema decoders and PyAV. Keep the package independent of its consumers.
 
 ## Browser library
 

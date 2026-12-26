@@ -20,6 +20,8 @@ from mcap.records import Attachment, Chunk, Message, Metadata
 from mcap.stream_reader import StreamReader, breakup_chunk
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from _typeshed import ReadableBuffer
 
 CAMERA_GROUP = "cameras"
@@ -366,6 +368,21 @@ def test_failed_metadata_write_cannot_finalize_a_partial_record() -> None:
     assert not stream.getvalue().endswith(b"MCAP0\r\n")
 
 
+def test_failed_writer_leaves_the_next_batch_for_another_writer() -> None:
+    stream = BytesIO()
+    writer = GroupedMcapWriter(stream, chunk_size=1)
+    channel = writer.register_channel("/state", "binary", NO_SCHEMA_ID, group=STATE_GROUP)
+    stream.close()
+    with pytest.raises(ValueError, match="closed file"):
+        writer.write_message(channel, 0, b"first")
+
+    pending = (channel, 1, b"next", 1, 0)
+    messages = iter([pending])
+    with pytest.raises(RuntimeError, match="writer is failed"):
+        writer.write_merged(messages)
+    assert next(messages, None) == pending
+
+
 def test_each_group_splits_at_its_own_or_default_chunk_target() -> None:
     stream = BytesIO()
     targets = {CAMERA_GROUP: 128 * 1024, STATE_GROUP: 512 * 1024}
@@ -473,3 +490,69 @@ def test_merge_preserves_payloads_sequences_and_stable_topic_order(tmp_path: Pat
             ("/z", 5, b"last", 4, 4),
             ("/z", 8, b"end", 7, 12),
         ]
+
+
+def test_merge_iterator_cannot_publish_an_incomplete_batch(tmp_path: Path) -> None:
+    output = tmp_path / "combined.mcap"
+    with GroupedMcapWriter(output) as writer:
+        channel = writer.register_channel("/state", "binary", NO_SCHEMA_ID, group=STATE_GROUP)
+
+        def messages() -> Iterator[tuple[ChannelId, int, bytes, int, int]]:
+            yield channel, 1, b"first", 1, 0
+            with pytest.raises(RuntimeError, match="busy"):
+                writer.finish()
+            yield channel, 2, b"second", 2, 1
+
+        writer.write_merged(messages())
+        assert not output.exists()
+    with output.open("rb") as stream:
+        assert [
+            message.data
+            for _, _, message in make_reader(stream, validate_crcs=True).iter_messages()
+        ] == [b"first", b"second"]
+
+
+def test_replacement_is_visible_only_after_successful_finish(tmp_path: Path) -> None:
+    path = tmp_path / "capture.mcap"
+    path.write_bytes(b"previous capture")
+    writer = GroupedMcapWriter(path, chunk_size=1)
+    channel = writer.register_channel("/state", "binary", NO_SCHEMA_ID, group=STATE_GROUP)
+    writer.write_message(channel, 0, b"replacement")
+    assert path.read_bytes() == b"previous capture"
+    writer.finish()
+    with path.open("rb") as stream:
+        assert [
+            message.data
+            for _, _, message in make_reader(stream, validate_crcs=True).iter_messages()
+        ] == [b"replacement"]
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_dropping_unfinished_writer_discards_staging_file(tmp_path: Path) -> None:
+    path = tmp_path / "capture.mcap"
+    writer = GroupedMcapWriter(path)
+    writer.add_metadata("test", {"source": "capture"})
+    del writer
+    assert not list(tmp_path.iterdir())
+
+
+def test_stream_callback_cannot_abort_its_own_finalization() -> None:
+    class ReentrantStream(BytesIO):
+        abort_on_flush: GroupedMcapWriter | None = None
+
+        def flush(self) -> None:
+            if self.abort_on_flush is not None:
+                writer, self.abort_on_flush = self.abort_on_flush, None
+                with pytest.raises(RuntimeError, match="writer is finalizing"):
+                    writer.abort()
+            super().flush()
+
+    stream = ReentrantStream()
+    with GroupedMcapWriter(stream) as writer:
+        writer.add_metadata("capture", {"source": "test"})
+        stream.abort_on_flush = writer
+    assert stream.abort_on_flush is None
+    stream.seek(0)
+    assert list(make_reader(stream, validate_crcs=True).iter_metadata()) == [
+        Metadata("capture", {"source": "test"})
+    ]
