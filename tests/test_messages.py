@@ -190,6 +190,7 @@ def test_channels_that_cannot_carry_compressed_video_are_rejected(
         (b"bool[] data\nstring format\n", "has no .* data"),
         (b"uint8[<=oops] data\nstring format\n", "malformed array bound"),
         (b"uint8[] data\nstring format\nstring data\n", "duplicate field"),
+        (b"uint8[] data\nstring format\nwstring label\n", "wstring fields are not supported"),
     ],
 )
 def test_invalid_video_field_definitions_are_rejected(
@@ -203,6 +204,11 @@ def test_cdr_video_rejects_an_unterminated_format() -> None:
     encoded = encode_compressed_video(0, "front", b"frame", "h264", "cdr")
     with pytest.raises(ValueError, match="invalid NUL terminator"):
         _ros2_codec().decode(encoded[:-1] + b"!")
+
+
+def test_cdr_video_rejects_a_timestamp_outside_the_ros2_range() -> None:
+    with pytest.raises(ValueError, match="CompressedVideo timestamp exceeds ROS 2 seconds range"):
+        encode_compressed_video(2**31 * 1_000_000_000, "front", b"frame", "h264", "cdr")
 
 
 @pytest.mark.parametrize(

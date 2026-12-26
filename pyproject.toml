@@ -34,6 +34,7 @@ dev = [
     "lz4>=4.3.2",
     "numpy>=2.5.5",
     "maturin>=1.9,<2",
+    "foxglove-schemas-protobuf>=0.4",
     "mcap>=1.4",
     "mcap-protobuf-support>=0.5.4",
     "mcap-ros2-support>=0.5.7",

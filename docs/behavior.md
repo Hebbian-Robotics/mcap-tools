@@ -62,6 +62,7 @@ preceding frame interval. Failed exports preserve the source and existing output
 JPEG and PNG dimensions are read from their headers and checked before decoding,
 and the decoder cannot allocate a larger picture than the checked header.
 
+Individual camera payloads are limited to 32 MiB before decoding.
 `maximum_chunk_bytes`, 48 MiB by default, bounds each MCAP record the exporter
 reads, each chunk's decompressed size and the camera messages buffered across
 overlapping chunks. Chunks whose compression frame and MCAP header disagree on
