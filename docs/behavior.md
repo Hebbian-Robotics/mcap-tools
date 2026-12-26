@@ -14,7 +14,8 @@ The upstream writer owns format serialization; use the
 - Metadata and attachments flush pending messages before they are written.
 - Grouping changes physical message order. Use indexed, log-time-ordered reads
   when time order is required. Schema/channel-only chunks may contain no messages.
-- Python file-path outputs are staged and published atomically after success.
+- For path outputs Rust creates a temporary file beside the destination,
+  writes directly to it and atomically replaces the destination on success.
   Successful finish writes and flushes the footer. Caller-owned Python streams
   remain open. Dropping a writer abandons buffered messages. A partial write
   failure prevents the writer from finalizing the archive.
@@ -66,9 +67,12 @@ coding scan. Neither operation re-encodes video.
 The exporter reads Foxglove video/image and ROS 2 camera messages encoded as JSON,
 protobuf or CDR. Choose an exact topic when the file declares multiple cameras.
 For the two bundled `CompressedVideo` schemas, it uses `CompressedVideoCodec`.
-Rust reads, checks and orders MCAP messages and computes frame timing in
-batches while PyO3 releases the GIL. Python adapts other schemas through JSON,
-protobuf and ROS 2 decoders and uses PyAV for codec and MP4 operations.
+Rust orders messages, reads JSON byte arrays and base64 payloads, validates
+frame layouts, removes row padding and prepares H.264 packets. PyO3 releases
+the GIL during batch preparation and reacquires it for dynamic protobuf and
+ROS 2 decoders. PyAV handles codec and MP4 operations. Rust closes the muxer
+before publishing the staged video with a hard link. Publication fails if a
+destination already exists, including a dangling symlink.
 
 | Input | Output behavior |
 | --- | --- |

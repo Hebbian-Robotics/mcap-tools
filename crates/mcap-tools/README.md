@@ -41,8 +41,12 @@ until the selected range ends. The file must have a summary. If it has no chunk
 indexes, the reader scans the data section for record positions.
 
 For video export, `reader::camera::CameraReader` selects a camera topic and
-returns batches of frames with MP4 timestamps and durations. The Python adapter
-translates its exclusive end time into the final included nanosecond.
+returns batches of frames with MP4 timestamps and durations. Wrap the reader in
+`reader::camera::export::CameraExport` to prepare H.264, JPEG, PNG or contiguous
+raw frames. Supply a decoder for custom binary layouts and call `check_size`
+with the codec's dimensions before writing each decoded picture or changed
+H.264 configuration. Python converts its exclusive end time to the final
+included nanosecond.
 
 Maintained by Hebbian Robotics under Apache-2.0. This is an independent project,
 not an official Foxglove product.

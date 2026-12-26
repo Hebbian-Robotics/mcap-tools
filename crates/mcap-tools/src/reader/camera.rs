@@ -1,4 +1,5 @@
 //! Select one camera and prepare bounded, capture-timed batches for an MP4 muxer.
+pub mod export;
 use super::{ChannelReader, ReadError, Recording, Result};
 use crate::{
     messages::{self, CompressedVideoCodec},

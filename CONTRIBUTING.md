@@ -23,8 +23,8 @@ uv run pytest
 
 Use typed public APIs and descriptive names. Test observable results with real
 MCAP readers. The Rust writer owns grouping; upstream MCAP owns serialization.
-Python adapts streams and atomic path publication rather than duplicating the
-file format. Keep the package independent of its consumers.
+Keep path output and export sequencing in Rust. Python adapts caller-owned
+streams, dynamic schema decoders and PyAV. Keep the package independent of its consumers.
 
 ## Browser library
 

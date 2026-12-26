@@ -1,104 +1,188 @@
+//! Keep Python attached only for dynamic schema decoders and `PyAV` calls.
 use hebbian_mcap::reader::{
-    Recording,
-    camera::{self, CameraLimits, CameraReader, MAXIMUM_FRAME_BYTES},
+    ReadError, Recording,
+    camera::{
+        self, CameraLimits, CameraReader, MAXIMUM_FRAME_BYTES,
+        export::{CameraExport, CameraMessage, Picture, PreparedFrame},
+    },
 };
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
-use std::path::PathBuf;
+use pyo3::{
+    exceptions::{PyFileExistsError, PyValueError},
+    prelude::*,
+    types::PyBytes,
+};
+use std::{fs, path::PathBuf};
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<NativeCameraReader>()?;
+    module.add_function(wrap_pyfunction!(export_camera, module)?)?;
     module.add("VIDEO_SCHEMAS", camera::VIDEO_SCHEMAS)?;
     module.add("RAW_IMAGE_SCHEMAS", camera::RAW_IMAGE_SCHEMAS)?;
     module.add("COMPRESSED_IMAGE_SCHEMAS", camera::COMPRESSED_IMAGE_SCHEMAS)?;
     module.add("MAXIMUM_FRAME_BYTES", MAXIMUM_FRAME_BYTES)
 }
 
-#[pyclass(module = "hebbian_mcap._native")]
-struct NativeCameraReader(CameraReader);
+struct ExportError(PyErr);
+impl From<ReadError> for ExportError {
+    fn from(error: ReadError) -> Self {
+        Self(PyValueError::new_err(error.to_string()))
+    }
+}
+impl From<PyErr> for ExportError {
+    fn from(error: PyErr) -> Self {
+        Self(error)
+    }
+}
 
-type Frame<'py> = (u64, u64, u64, Bound<'py, PyBytes>);
-type Schema<'py> = (u16, String, String, Bound<'py, PyBytes>);
+type Decoded<'py> = (Bound<'py, PyBytes>, String, Option<(u64, u64, u64)>);
 
-#[pymethods]
-impl NativeCameraReader {
-    #[new]
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        python: Python<'_>,
-        path: PathBuf,
-        topic: Option<String>,
-        start_ns: u64,
-        last_ns: u64,
-        maximum_chunk_bytes: usize,
-        maximum_frames: u64,
-        minimum_duration_ns: u64,
-        maximum_duration_ns: u64,
-        maximum_fps: f64,
-    ) -> PyResult<Self> {
-        python
-            .detach(move || {
-                let recording = Recording::open(path, maximum_chunk_bytes)?;
-                CameraReader::new(
-                    recording,
-                    topic.as_deref(),
-                    start_ns..=last_ns,
-                    CameraLimits {
-                        maximum_frames,
-                        minimum_duration_ns,
-                        maximum_duration_ns,
-                        maximum_fps,
-                    },
-                )
-            })
-            .map(Self)
-            .map_err(|error| PyValueError::new_err(error.to_string()))
-    }
+fn decode(backend: &Py<PyAny>, data: &[u8], raw: bool) -> Result<CameraMessage, ExportError> {
+    Python::attach(|python| {
+        let (payload, encoding, layout): Decoded<'_> = backend
+            .bind(python)
+            .call_method1("decode_message", (PyBytes::new(python, data), raw))?
+            .extract()?;
+        Ok(CameraMessage {
+            data: payload.as_bytes().to_vec(),
+            encoding,
+            layout,
+        })
+    })
+}
 
-    #[getter]
-    fn topic(&self) -> &str {
-        &self.0.channel.topic
+fn write_frame(
+    backend: &Bound<'_, PyAny>,
+    export: &mut CameraExport,
+    frame: PreparedFrame,
+) -> Result<(), ExportError> {
+    let python = backend.py();
+    let data = PyBytes::new(python, &frame.data);
+    let timing = (frame.pts, frame.duration);
+    match frame.picture {
+        Picture::H264 {
+            keyframe,
+            configuration,
+        } => {
+            let dimensions = if let Some(configuration) = configuration {
+                let (width, height) = backend
+                    .call_method1("probe", (PyBytes::new(python, &configuration), &data))?
+                    .extract()?;
+                export.check_size(width, height)?;
+                Some((width, height))
+            } else {
+                None
+            };
+            backend.call_method1("remux", (data, keyframe, dimensions, timing))?;
+        }
+        Picture::Compressed {
+            codec,
+            decoder_limit,
+        } => {
+            let image = backend.call_method1("decode_image", (data, codec, decoder_limit))?;
+            export.check_size(
+                image.getattr("width")?.extract()?,
+                image.getattr("height")?.extract()?,
+            )?;
+            backend.call_method1("encode", (image, timing))?;
+        }
+        Picture::Raw {
+            format,
+            width,
+            height,
+            channels,
+        } => {
+            backend.call_method1(
+                "encode_raw",
+                (data, format, width, height, channels, timing),
+            )?;
+        }
     }
-    #[getter]
-    fn start_timestamp_ns(&self) -> u64 {
-        self.0.start_timestamp_ns
+    Ok(())
+}
+
+fn write_video(backend: &Bound<'_, PyAny>, mut export: CameraExport) -> Result<u64, ExportError> {
+    let mut elapsed = 0;
+    let adapter = backend.as_unbound();
+    loop {
+        let batch = backend
+            .py()
+            .detach(|| export.next_batch(|data, raw| decode(adapter, data, raw)))?;
+        if batch.is_empty() {
+            break;
+        }
+        for frame in batch {
+            elapsed = frame.elapsed_ms;
+            write_frame(backend, &mut export, frame)?;
+        }
     }
-    #[getter]
-    fn elementary_video(&self) -> bool {
-        self.0.elementary_video()
+    backend.call_method0("finish")?;
+    Ok(elapsed)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
+fn export_camera(
+    python: Python<'_>,
+    source: PathBuf,
+    output: PathBuf,
+    topic: Option<String>,
+    start_ns: u64,
+    last_ns: u64,
+    maximum_chunk_bytes: usize,
+    maximum_pixels: u64,
+    minimum_seconds: f64,
+    maximum_seconds: f64,
+    maximum_fps: f64,
+    backend_factory: &Bound<'_, PyAny>,
+) -> PyResult<(u64, String, u64)> {
+    let metadata = source.metadata()?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(PyValueError::new_err(
+            "MCAP source must be a nonempty local file",
+        ));
     }
-    #[getter]
-    fn message_encoding(&self) -> &str {
-        &self.0.channel.message_encoding
+    let output = std::path::absolute(output)?;
+    if output.symlink_metadata().is_ok() {
+        return Err(PyFileExistsError::new_err(output));
     }
-    #[getter]
-    fn schema<'py>(&self, python: Python<'py>) -> PyResult<Schema<'py>> {
-        let schema = self
-            .0
-            .channel
-            .schema
-            .as_ref()
-            .ok_or_else(|| PyValueError::new_err("missing schema"))?;
-        Ok((
+    let parent = output
+        .parent()
+        .ok_or_else(|| PyValueError::new_err("invalid destination"))?;
+    let reader = python
+        .detach(|| {
+            let limits = CameraLimits::from_seconds(minimum_seconds, maximum_seconds, maximum_fps)?;
+            let recording = Recording::open(source, maximum_chunk_bytes)?;
+            CameraReader::new(recording, topic.as_deref(), start_ns..=last_ns, limits)
+        })
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let camera_topic = reader.channel.topic.clone();
+    let timestamp = reader.start_timestamp_ns;
+    let schema = reader
+        .channel
+        .schema
+        .as_ref()
+        .ok_or_else(|| PyValueError::new_err("missing schema"))?;
+    let adapter = if reader.elementary_video() || reader.channel.message_encoding == "json" {
+        None
+    } else {
+        Some((
+            &reader.channel.message_encoding,
             schema.id,
-            schema.name.clone(),
-            schema.encoding.clone(),
+            &schema.name,
+            &schema.encoding,
             PyBytes::new(python, &schema.data),
         ))
-    }
-    fn next_batch<'py>(&mut self, python: Python<'py>) -> PyResult<Vec<Frame<'py>>> {
-        let batch = python
-            .detach(|| self.0.next_batch())
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        Ok(batch
-            .into_iter()
-            .map(|frame| {
-                (
-                    frame.pts,
-                    frame.duration,
-                    frame.elapsed_ms,
-                    PyBytes::new(python, &frame.data),
-                )
-            })
-            .collect())
-    }
+    };
+    fs::create_dir_all(parent)?;
+    let directory = tempfile::Builder::new()
+        .prefix(".camera-export-")
+        .tempdir_in(parent)?;
+    let staged = directory.path().join("video.mp4");
+    let backend = backend_factory.call1((&staged, adapter))?;
+    let result = write_video(&backend, CameraExport::new(reader, maximum_pixels));
+    let closed = backend.call_method0("close");
+    let elapsed = result.map_err(|error| error.0)?;
+    closed?;
+    // Publish without clobbering a destination created during export.
+    fs::hard_link(staged, output)?;
+    Ok((elapsed, camera_topic, timestamp))
 }

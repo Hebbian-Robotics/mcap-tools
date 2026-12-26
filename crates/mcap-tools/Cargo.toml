@@ -14,9 +14,12 @@ readme = "README.md"
 default = ["messages", "lz4"]
 messages = ["dep:framekit", "dep:prost", "dep:prost-types", "dep:thiserror"]
 lz4 = ["mcap/lz4"]
-reader = ["messages", "dep:crc32fast", "dep:lz4", "dep:zstd"]
+reader = ["messages", "dep:base64", "dep:serde", "dep:serde_json", "dep:crc32fast", "dep:lz4", "dep:zstd"]
 
 [dependencies]
+base64 = { version = "0.22", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", features = ["raw_value"], optional = true }
 crc32fast = { version = "1", optional = true }
 lz4 = { version = "1", optional = true }
 zstd = { version = "0.14", optional = true }

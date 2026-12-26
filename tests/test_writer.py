@@ -473,3 +473,49 @@ def test_merge_preserves_payloads_sequences_and_stable_topic_order(tmp_path: Pat
             ("/z", 5, b"last", 4, 4),
             ("/z", 8, b"end", 7, 12),
         ]
+
+
+def test_replacement_is_visible_only_after_successful_finish(tmp_path: Path) -> None:
+    path = tmp_path / "capture.mcap"
+    path.write_bytes(b"previous capture")
+    writer = GroupedMcapWriter(path, chunk_size=1)
+    channel = writer.register_channel("/state", "binary", NO_SCHEMA_ID, group=STATE_GROUP)
+    writer.write_message(channel, 0, b"replacement")
+    assert path.read_bytes() == b"previous capture"
+    writer.finish()
+    with path.open("rb") as stream:
+        assert [
+            message.data
+            for _, _, message in make_reader(stream, validate_crcs=True).iter_messages()
+        ] == [b"replacement"]
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_dropping_unfinished_writer_discards_staging_file(tmp_path: Path) -> None:
+    path = tmp_path / "capture.mcap"
+    writer = GroupedMcapWriter(path)
+    writer.add_metadata("test", {"source": "capture"})
+    del writer
+    assert not list(tmp_path.iterdir())
+
+
+def test_stream_callback_cannot_abort_its_own_finalization() -> None:
+    class ReentrantStream(BytesIO):
+        abort_on_flush: GroupedMcapWriter | None = None
+
+        def flush(self) -> None:
+            if self.abort_on_flush is not None:
+                writer, self.abort_on_flush = self.abort_on_flush, None
+                with pytest.raises(RuntimeError, match="writer is finalizing"):
+                    writer.abort()
+            super().flush()
+
+    stream = ReentrantStream()
+    with GroupedMcapWriter(stream) as writer:
+        writer.add_metadata("capture", {"source": "test"})
+        stream.abort_on_flush = writer
+    assert stream.abort_on_flush is None
+    stream.seek(0)
+    assert list(make_reader(stream, validate_crcs=True).iter_metadata()) == [
+        Metadata("capture", {"source": "test"})
+    ]

@@ -25,6 +25,10 @@ pub enum ReadError {
     #[error(transparent)]
     Timing(#[from] crate::video_timing::TimingError),
     #[error(transparent)]
+    Image(#[from] framekit::image::ImageError),
+    #[error(transparent)]
+    Video(#[from] framekit::h264::access_units::AccessUnitError),
+    #[error(transparent)]
     Message(#[from] crate::messages::MessageError),
     #[error("{0}")]
     Camera(&'static str),

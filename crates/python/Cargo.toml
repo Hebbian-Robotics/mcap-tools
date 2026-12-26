@@ -13,6 +13,7 @@ name = "_native"
 crate-type = ["cdylib"]
 
 [dependencies]
+tempfile = "3"
 framekit-python = { path = "../framekit/python" }
 hebbian-mcap = { path = "../mcap-tools", default-features = false, features = ["reader"] }
 pyo3 = { version = "0.30", features = ["abi3-py312"] }

@@ -33,3 +33,23 @@ attestations. Never commit publishing credentials.
    ```
 
 Consumers can then update their package versions or Git source pins.
+
+## FFmpeg distribution decision
+
+Keep PyAV in the optional video extra. [PyAV provides FFmpeg wheels](https://github.com/PyAV-Org/PyAV)
+for Linux, macOS and Windows. The base wheel needs no video libraries. Before
+changing the backend, run the same capture fixtures on each platform and verify
+the lossless RGB encoder, JPEG and PNG decoding, irregular packet timestamps,
+unchanged H.264 payloads and decoder pixel limits.
+
+- [ffmpeg-next](https://crates.io/crates/ffmpeg-next) is widely used but
+  describes its maintenance focus as compatibility with FFmpeg releases.
+- [rsmpeg](https://github.com/larksuite/rsmpeg) supports static and dynamic
+  linking. Either would require a plan to provide compatible FFmpeg libraries
+  for each wheel target and keep the base installation independent.
+- The current image export path uses `libx264rgb`. The [FFmpeg license notes](https://www.ffmpeg.org/doxygen/trunk/md_LICENSE.html)
+  list libx264 among libraries that require a GPL-enabled FFmpeg build. Review
+  the exact build and redistribution requirements before bundling binaries.
+
+Revisit direct bindings if measurements show the codec adapter is a bottleneck,
+or a Rust-only application needs to produce MP4 without Python.

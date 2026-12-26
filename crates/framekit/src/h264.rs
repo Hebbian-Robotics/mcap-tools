@@ -16,6 +16,10 @@ pub enum ScanError {
     InvalidSliceType(u64),
     #[error("H.264 continuation slice before any picture starts")]
     OrphanSlice,
+    #[error("inconsistent H.264 scan counters")]
+    InvalidState,
+    #[error("H.264 picture count overflow")]
+    CountOverflow,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -122,6 +126,29 @@ pub fn count_picture_starts(stream: &[u8]) -> Result<usize, ScanError> {
 }
 
 impl PictureCodingScanner {
+    /// Restore the counters and the run before the current picture. A continuation
+    /// slice can still turn that picture into a B-picture.
+    pub fn resume(scan: PictureCodingScan, preceding_b_run: usize) -> Result<Self, ScanError> {
+        if scan.b_picture_count > scan.picture_count
+            || scan.reorder_depth > scan.b_picture_count
+            || scan.trailing_b_pictures > scan.reorder_depth
+            || preceding_b_run > scan.reorder_depth
+            || (scan.b_picture_count == 0) != (scan.reorder_depth == 0)
+            || (scan.trailing_b_pictures != 0 && scan.trailing_b_pictures - 1 != preceding_b_run)
+        {
+            return Err(ScanError::InvalidState);
+        }
+        Ok(Self {
+            scan,
+            preceding_b_run,
+        })
+    }
+
+    #[must_use]
+    pub fn preceding_b_run(&self) -> usize {
+        self.preceding_b_run
+    }
+
     #[must_use]
     pub fn result(&self) -> PictureCodingScan {
         self.scan
@@ -145,15 +172,24 @@ impl PictureCodingScanner {
         let scan = &mut self.scan;
         if starts_picture {
             self.preceding_b_run = scan.trailing_b_pictures;
-            scan.picture_count += 1;
+            scan.picture_count = scan
+                .picture_count
+                .checked_add(1)
+                .ok_or(ScanError::CountOverflow)?;
             scan.trailing_b_pictures = 0;
         } else if scan.picture_count == 0 {
             return Err(ScanError::OrphanSlice);
         }
         // A later slice may reclassify this picture, extending the prior run.
         if is_b_slice && scan.trailing_b_pictures == 0 {
-            scan.b_picture_count += 1;
-            scan.trailing_b_pictures = self.preceding_b_run + 1;
+            scan.b_picture_count = scan
+                .b_picture_count
+                .checked_add(1)
+                .ok_or(ScanError::CountOverflow)?;
+            scan.trailing_b_pictures = self
+                .preceding_b_run
+                .checked_add(1)
+                .ok_or(ScanError::CountOverflow)?;
             scan.reorder_depth = scan.reorder_depth.max(scan.trailing_b_pictures);
         }
         Ok(())

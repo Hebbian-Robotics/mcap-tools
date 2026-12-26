@@ -1,18 +1,27 @@
 use framekit::{h264::access_units, video_timing};
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
 
+// Bind the type to its actual import location in standalone and embedded wheels.
+fn register_class<T: pyo3::PyClass>(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<T>()?;
+    module
+        .py()
+        .get_type::<T>()
+        .setattr("__module__", module.name()?)
+}
+
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(compressed_layout, module)?)?;
     module.add_function(wrap_pyfunction!(raw_layout, module)?)?;
     module.add_function(wrap_pyfunction!(check_dimensions, module)?)?;
-    module.add_class::<NativePictureCodingScanner>()?;
-    module.add_class::<NativeRemuxState>()?;
+    register_class::<NativePictureCodingScanner>(module)?;
+    register_class::<NativeRemuxState>(module)?;
     module.add_function(wrap_pyfunction!(count_h264_pictures, module)?)?;
     module.add_function(wrap_pyfunction!(annex_b_nal_offsets_and_types, module)?)?;
     module.add_function(wrap_pyfunction!(split_annex_b_stream, module)?)?;
     module.add_function(wrap_pyfunction!(inspect_access_unit, module)?)?;
-    module.add_class::<InspectedPicture>()?;
-    module.add_class::<NativeFrameClock>()?;
+    register_class::<InspectedPicture>(module)?;
+    register_class::<NativeFrameClock>(module)?;
     module.add_function(wrap_pyfunction!(mp4_timing, module)?)?;
     module.add("VIDEO_TICKS_PER_SECOND", video_timing::TICKS_PER_SECOND)?;
     module.add(
@@ -29,8 +38,34 @@ struct NativePictureCodingScanner(framekit::h264::PictureCodingScanner);
 #[pymethods]
 impl NativePictureCodingScanner {
     #[new]
-    fn new() -> Self {
-        Self::default()
+    #[pyo3(signature=(picture_count=0,b_picture_count=0,reorder_depth=0,trailing_b_pictures=0,preceding_b_run=0))]
+    fn new(
+        picture_count: usize,
+        b_picture_count: usize,
+        reorder_depth: usize,
+        trailing_b_pictures: usize,
+        preceding_b_run: usize,
+    ) -> PyResult<Self> {
+        let scan = framekit::h264::PictureCodingScan {
+            picture_count,
+            b_picture_count,
+            reorder_depth,
+            trailing_b_pictures,
+        };
+        framekit::h264::PictureCodingScanner::resume(scan, preceding_b_run)
+            .map(Self)
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    fn __getnewargs__(&self) -> (usize, usize, usize, usize, usize) {
+        let scan = self.0.result();
+        (
+            scan.picture_count,
+            scan.b_picture_count,
+            scan.reorder_depth,
+            scan.trailing_b_pictures,
+            self.0.preceding_b_run(),
+        )
     }
 
     fn update(&mut self, access_unit: &[u8]) -> PyResult<()> {

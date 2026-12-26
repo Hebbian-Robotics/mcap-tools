@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import math
 import re
@@ -983,3 +984,14 @@ def test_zstd_window_limit_applies_even_after_an_empty_frame(tmp_path: Path) -> 
         export_mcap_camera(
             source, tmp_path / "camera.mp4", limits=replace(LIMITS, maximum_chunk_bytes=5000)
         )
+
+
+def test_base64_images_skip_row_padding_without_changing_pixels(tmp_path: Path) -> None:
+    source = tmp_path / "padded.mcap"
+    expected = np.arange(16 * 16 * 3, dtype=np.uint8).reshape(16, 16, 3)
+    padded = b"".join(row.tobytes() + b"padding" for row in expected)
+    message = {**_raw_image(), "step": 55, "data": base64.b64encode(padded).decode("ascii")}
+    _write_image_mcap(source, [(offset, message) for offset in FRAME_TIMES_NS])
+    result = export_mcap_camera(source, tmp_path / "padded.mp4")
+    for frame in _read_timed_frames(result.video_path):
+        np.testing.assert_array_equal(frame.to_ndarray(format="rgb24"), expected)
