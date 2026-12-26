@@ -20,6 +20,8 @@ from mcap.records import Attachment, Chunk, Message, Metadata
 from mcap.stream_reader import StreamReader, breakup_chunk
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from _typeshed import ReadableBuffer
 
 CAMERA_GROUP = "cameras"
@@ -473,6 +475,26 @@ def test_merge_preserves_payloads_sequences_and_stable_topic_order(tmp_path: Pat
             ("/z", 5, b"last", 4, 4),
             ("/z", 8, b"end", 7, 12),
         ]
+
+
+def test_merge_iterator_cannot_publish_an_incomplete_batch(tmp_path: Path) -> None:
+    output = tmp_path / "combined.mcap"
+    with GroupedMcapWriter(output) as writer:
+        channel = writer.register_channel("/state", "binary", NO_SCHEMA_ID, group=STATE_GROUP)
+
+        def messages() -> Iterator[tuple[ChannelId, int, bytes, int, int]]:
+            yield channel, 1, b"first", 1, 0
+            with pytest.raises(RuntimeError, match="busy"):
+                writer.finish()
+            yield channel, 2, b"second", 2, 1
+
+        writer.write_merged(messages())
+        assert not output.exists()
+    with output.open("rb") as stream:
+        assert [
+            message.data
+            for _, _, message in make_reader(stream, validate_crcs=True).iter_messages()
+        ] == [b"first", b"second"]
 
 
 def test_replacement_is_visible_only_after_successful_finish(tmp_path: Path) -> None:

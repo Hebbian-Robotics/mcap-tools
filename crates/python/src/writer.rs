@@ -119,6 +119,20 @@ struct ActiveWriter {
 }
 
 impl ActiveWriter {
+    fn write<T: Send>(
+        &mut self,
+        python: Python<'_>,
+        write: impl FnOnce(&mut Archive) -> mcap::McapResult<T> + Send,
+    ) -> PyResult<T> {
+        let result = if self.staged.is_some() {
+            let archive = &mut self.archive;
+            python.detach(|| write(archive))
+        } else {
+            write(&mut self.archive)
+        };
+        result.map_err(python_error)
+    }
+
     fn finish(mut self) -> PyResult<()> {
         self.archive.finish().map_err(python_error)?;
         if let Some(path) = self.staged {
@@ -137,6 +151,13 @@ enum State {
 }
 
 impl State {
+    fn active(&mut self, operation: &str) -> PyResult<&mut ActiveWriter> {
+        match self {
+            Self::Active(active) => Ok(active),
+            _ => Err(self.inactive(operation)),
+        }
+    }
+
     fn inactive(&self, operation: &str) -> PyErr {
         let status = match self {
             Self::Active(_) => "busy",
@@ -168,17 +189,7 @@ impl NativeWriter {
         operation: &str,
         write: impl FnOnce(&mut Archive) -> mcap::McapResult<T> + Send,
     ) -> PyResult<T> {
-        let mut state = self.state()?;
-        let State::Active(active) = &mut *state else {
-            return Err(state.inactive(operation));
-        };
-        let result = if active.staged.is_some() {
-            let archive = &mut active.archive;
-            python.detach(|| write(archive))
-        } else {
-            write(&mut active.archive)
-        };
-        result.map_err(python_error)
+        self.state()?.active(operation)?.write(python, write)
     }
 }
 
@@ -280,13 +291,10 @@ impl NativeWriter {
     /// Write a batch of (channel, log time, data, publish time, sequence) entries
     /// on a common clock in stable (log time, topic) order.
     fn write_merged(&self, messages: &Bound<'_, PyAny>) -> PyResult<()> {
-        // A closed writer must not consume any part of the caller's iterator.
-        {
-            let state = self.state()?;
-            if !matches!(*state, State::Active(_)) {
-                return Err(state.inactive("merge messages"));
-            }
-        }
+        // Iteration can call back into Python. Reserve the writer before even
+        // asking for an iterator so finish cannot publish a partial batch.
+        let mut state = self.state()?;
+        let active = state.active("merge messages")?;
         let mut batch = Vec::new();
         for entry in messages.try_iter()? {
             let (channel_id, log_time, data, publish_time, sequence): (
@@ -306,9 +314,7 @@ impl NativeWriter {
                 data,
             ));
         }
-        self.write(messages.py(), "merge messages", |archive| {
-            archive.write_merged(batch)
-        })
+        active.write(messages.py(), |archive| archive.write_merged(batch))
     }
 
     fn add_metadata(
