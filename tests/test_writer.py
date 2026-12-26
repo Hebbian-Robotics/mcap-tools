@@ -368,6 +368,21 @@ def test_failed_metadata_write_cannot_finalize_a_partial_record() -> None:
     assert not stream.getvalue().endswith(b"MCAP0\r\n")
 
 
+def test_failed_writer_leaves_the_next_batch_for_another_writer() -> None:
+    stream = BytesIO()
+    writer = GroupedMcapWriter(stream, chunk_size=1)
+    channel = writer.register_channel("/state", "binary", NO_SCHEMA_ID, group=STATE_GROUP)
+    stream.close()
+    with pytest.raises(ValueError, match="closed file"):
+        writer.write_message(channel, 0, b"first")
+
+    pending = (channel, 1, b"next", 1, 0)
+    messages = iter([pending])
+    with pytest.raises(RuntimeError, match="writer is failed"):
+        writer.write_merged(messages)
+    assert next(messages, None) == pending
+
+
 def test_each_group_splits_at_its_own_or_default_chunk_target() -> None:
     stream = BytesIO()
     targets = {CAMERA_GROUP: 128 * 1024, STATE_GROUP: 512 * 1024}

@@ -151,13 +151,6 @@ enum State {
 }
 
 impl State {
-    fn active(&mut self, operation: &str) -> PyResult<&mut ActiveWriter> {
-        match self {
-            Self::Active(active) => Ok(active),
-            _ => Err(self.inactive(operation)),
-        }
-    }
-
     fn inactive(&self, operation: &str) -> PyErr {
         let status = match self {
             Self::Active(_) => "busy",
@@ -183,13 +176,31 @@ impl NativeWriter {
             .map_err(|_| PyRuntimeError::new_err("writer is busy"))
     }
 
+    fn with_active<T>(
+        &self,
+        operation: &str,
+        run: impl FnOnce(&mut ActiveWriter) -> PyResult<T>,
+    ) -> PyResult<T> {
+        let mut state = self.state()?;
+        let State::Active(active) = &mut *state else {
+            return Err(state.inactive(operation));
+        };
+        let result = run(active);
+        // Only the archive knows whether the failure occurred before writing.
+        // Keep a usable writer on validation errors and discard failed staging files.
+        if active.archive.is_failed() {
+            *state = State::Failed;
+        }
+        result
+    }
+
     fn write<T: Send>(
         &self,
         python: Python<'_>,
         operation: &str,
         write: impl FnOnce(&mut Archive) -> mcap::McapResult<T> + Send,
     ) -> PyResult<T> {
-        self.state()?.active(operation)?.write(python, write)
+        self.with_active(operation, |active| active.write(python, write))
     }
 }
 
@@ -293,28 +304,28 @@ impl NativeWriter {
     fn write_merged(&self, messages: &Bound<'_, PyAny>) -> PyResult<()> {
         // Iteration can call back into Python. Reserve the writer before even
         // asking for an iterator so finish cannot publish a partial batch.
-        let mut state = self.state()?;
-        let active = state.active("merge messages")?;
-        let mut batch = Vec::new();
-        for entry in messages.try_iter()? {
-            let (channel_id, log_time, data, publish_time, sequence): (
-                u16,
-                u64,
-                PyBackedBytes,
-                u64,
-                u32,
-            ) = entry?.extract()?;
-            batch.push((
-                mcap::records::MessageHeader {
-                    channel_id,
-                    log_time,
-                    publish_time,
-                    sequence,
-                },
-                data,
-            ));
-        }
-        active.write(messages.py(), |archive| archive.write_merged(batch))
+        self.with_active("merge messages", |active| {
+            let mut batch = Vec::new();
+            for entry in messages.try_iter()? {
+                let (channel_id, log_time, data, publish_time, sequence): (
+                    u16,
+                    u64,
+                    PyBackedBytes,
+                    u64,
+                    u32,
+                ) = entry?.extract()?;
+                batch.push((
+                    mcap::records::MessageHeader {
+                        channel_id,
+                        log_time,
+                        publish_time,
+                        sequence,
+                    },
+                    data,
+                ));
+            }
+            active.write(messages.py(), |archive| archive.write_merged(batch))
+        })
     }
 
     fn add_metadata(
