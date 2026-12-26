@@ -2,7 +2,7 @@
 use hebbian_mcap::reader::{
     ReadError, Recording,
     camera::{
-        self, CameraLimits, CameraReader, MAXIMUM_FRAME_BYTES,
+        self, CameraKind, CameraLimits, CameraReader, MAXIMUM_FRAME_BYTES,
         export::{CameraExport, CameraMessage, Picture, PreparedFrame},
     },
 };
@@ -35,17 +35,25 @@ impl From<PyErr> for ExportError {
 
 type Decoded<'py> = (Bound<'py, PyBytes>, String, Option<(u64, u64, u64)>);
 
-fn decode(backend: &Py<PyAny>, data: &[u8], raw: bool) -> Result<CameraMessage, ExportError> {
+fn decode(
+    backend: &Py<PyAny>,
+    data: &[u8],
+    kind: CameraKind,
+) -> Result<CameraMessage, ExportError> {
     Python::attach(|python| {
         let (payload, encoding, layout): Decoded<'_> = backend
             .bind(python)
-            .call_method1("decode_message", (PyBytes::new(python, data), raw))?
+            .call_method1(
+                "decode_message",
+                (PyBytes::new(python, data), kind == CameraKind::Raw),
+            )?
             .extract()?;
-        Ok(CameraMessage {
-            data: payload.as_bytes().to_vec(),
-            encoding,
+        Ok(CameraMessage::from_fields(
+            kind,
+            payload.as_bytes().to_vec(),
+            &encoding,
             layout,
-        })
+        )?)
     })
 }
 
@@ -56,7 +64,7 @@ fn write_frame(
 ) -> Result<(), ExportError> {
     let python = backend.py();
     let data = PyBytes::new(python, &frame.data);
-    let timing = (frame.pts, frame.duration);
+    let timing = (frame.timing.pts.0, frame.timing.duration.0);
     match frame.picture {
         Picture::H264 {
             keyframe,
@@ -77,7 +85,8 @@ fn write_frame(
             codec,
             decoder_limit,
         } => {
-            let image = backend.call_method1("decode_image", (data, codec, decoder_limit))?;
+            let image =
+                backend.call_method1("decode_image", (data, codec.ffmpeg_name(), decoder_limit))?;
             export.check_size(
                 image.getattr("width")?.extract()?,
                 image.getattr("height")?.extract()?,
@@ -88,11 +97,17 @@ fn write_frame(
             format,
             width,
             height,
-            channels,
         } => {
             backend.call_method1(
                 "encode_raw",
-                (data, format, width, height, channels, timing),
+                (
+                    data,
+                    format.ffmpeg_name(),
+                    width,
+                    height,
+                    format.channels(),
+                    timing,
+                ),
             )?;
         }
     }
@@ -105,12 +120,12 @@ fn write_video(backend: &Bound<'_, PyAny>, mut export: CameraExport) -> Result<u
     loop {
         let batch = backend
             .py()
-            .detach(|| export.next_batch(|data, raw| decode(adapter, data, raw)))?;
+            .detach(|| export.next_batch(|data, kind| decode(adapter, data, kind)))?;
         if batch.is_empty() {
             break;
         }
         for frame in batch {
-            elapsed = frame.elapsed_ms;
+            elapsed = frame.timing.elapsed.0;
             write_frame(backend, &mut export, frame)?;
         }
     }
@@ -154,24 +169,17 @@ fn export_camera(
             CameraReader::new(recording, topic.as_deref(), start_ns..=last_ns, limits)
         })
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
-    let camera_topic = reader.channel.topic.clone();
-    let timestamp = reader.start_timestamp_ns;
-    let schema = reader
-        .channel
-        .schema
-        .as_ref()
-        .ok_or_else(|| PyValueError::new_err("missing schema"))?;
-    let adapter = if reader.elementary_video() || reader.channel.message_encoding == "json" {
-        None
-    } else {
-        Some((
-            &reader.channel.message_encoding,
+    let camera_topic = reader.channel().topic.clone();
+    let timestamp = reader.start_timestamp().0;
+    let adapter = reader.adapter_schema().map(|schema| {
+        (
+            &reader.channel().message_encoding,
             schema.id,
             &schema.name,
             &schema.encoding,
             PyBytes::new(python, &schema.data),
-        ))
-    };
+        )
+    });
     fs::create_dir_all(parent)?;
     let directory = tempfile::Builder::new()
         .prefix(".camera-export-")

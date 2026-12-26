@@ -141,7 +141,7 @@ jobs:
           key: ${{ matrix.os }}-python-3.12
           env-vars: CARGO CC CFLAGS CXX CMAKE RUST PYO3
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test --locked
+      - run: cargo test --all-features --locked
       - name: Build the ABI3 wheel
         id: wheel
         env:

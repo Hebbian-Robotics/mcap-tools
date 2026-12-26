@@ -1,6 +1,8 @@
 //! Seekable, bounded reads of a channel in MCAP log-time order.
 pub mod camera;
 mod chunk;
+#[cfg(test)]
+mod tests;
 use mcap::{
     Summary,
     records::{MessageHeader, Record, op},
@@ -16,6 +18,8 @@ use std::{
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReadError {
+    #[error("reader cannot resume after failure")]
+    Failed,
     #[error("Invalid MCAP recording: {0}")]
     Invalid(&'static str),
     #[error("Invalid MCAP recording: {0}")]
@@ -34,6 +38,12 @@ pub enum ReadError {
     Camera(&'static str),
 }
 type Result<T> = std::result::Result<T, ReadError>;
+
+enum ReadState<T> {
+    Reading(T),
+    Exhausted,
+    Failed,
+}
 
 pub struct Recording {
     file: BufReader<File>,
@@ -192,37 +202,68 @@ impl Recording {
         };
         positions.sort_unstable();
         self.summary = Summary::default();
-        Ok(ChannelReader {
+        let cursor = ChannelCursor {
             recording: self,
             channel,
             window,
             positions: positions.into_iter(),
             pending: BTreeMap::new(),
             arrival: 0,
-            buffered: 0,
-        })
+            buffered_bytes: 0,
+        };
+        Ok(ChannelReader(ReadState::Reading(Box::new(cursor))))
     }
 }
 
-pub struct ChannelReader {
+pub struct ChannelReader(ReadState<Box<ChannelCursor>>);
+
+impl ChannelReader {
+    /// Return the next message, or `None` at the end of the selected range.
+    /// An error may leave a partially read chunk. Discard it and fail every retry.
+    pub fn next_message(&mut self) -> Result<Option<(MessageHeader, Vec<u8>)>> {
+        let result = match &mut self.0 {
+            ReadState::Reading(cursor) => cursor.read_next(),
+            ReadState::Exhausted => return Ok(None),
+            ReadState::Failed => return Err(ReadError::Failed),
+        };
+        match &result {
+            Ok(Some(_)) => {}
+            Ok(None) => self.0 = ReadState::Exhausted,
+            Err(_) => self.0 = ReadState::Failed,
+        }
+        result
+    }
+}
+
+type MessageOrder = (u64, u64);
+type BufferedMessage = (MessageHeader, Vec<u8>);
+
+// Charge each entry's ordering key and message fields, even for empty payloads.
+// This bounds the entry count without depending on the tree's node layout.
+fn buffered_message_bytes(payload: &[u8]) -> usize {
+    size_of::<(MessageOrder, BufferedMessage)>() + payload.len()
+}
+
+struct ChannelCursor {
     recording: Recording,
     channel: u16,
     window: RangeInclusive<u64>,
     positions: std::vec::IntoIter<Position>,
-    pending: BTreeMap<(u64, u64), (MessageHeader, Vec<u8>)>,
+    pending: BTreeMap<MessageOrder, BufferedMessage>,
     arrival: u64,
-    buffered: usize,
+    buffered_bytes: usize,
 }
 
-impl ChannelReader {
+impl ChannelCursor {
     fn enqueue(&mut self, header: MessageHeader, data: &[u8]) -> Result<()> {
         if header.channel_id == self.channel && self.window.contains(&header.log_time) {
-            if data.len() > self.recording.limit - self.buffered {
+            let bytes = buffered_message_bytes(data);
+            if bytes > self.recording.limit - self.buffered_bytes {
                 return Err(ReadError::Invalid(
                     "overlapping camera chunks exceed the chunk byte limit",
                 ));
             }
-            self.buffered += data.len();
+            self.buffered_bytes += bytes;
             self.pending
                 .insert((header.log_time, self.arrival), (header, data.to_vec()));
             self.arrival += 1;
@@ -259,7 +300,7 @@ impl ChannelReader {
     }
 
     /// Hold overlapping chunks only until no unread chunk can precede the next message.
-    pub fn next_message(&mut self) -> Result<Option<(MessageHeader, Vec<u8>)>> {
+    fn read_next(&mut self) -> Result<Option<BufferedMessage>> {
         while let Some(&(start, offset)) = self.positions.as_slice().first() {
             if self
                 .pending
@@ -272,7 +313,7 @@ impl ChannelReader {
             self.load(offset)?;
         }
         Ok(self.pending.pop_first().map(|(_, message)| {
-            self.buffered -= message.1.len();
+            self.buffered_bytes -= buffered_message_bytes(&message.1);
             message
         }))
     }

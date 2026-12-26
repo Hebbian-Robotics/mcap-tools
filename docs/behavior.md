@@ -99,8 +99,11 @@ and the decoder cannot allocate a larger picture than the checked header.
 Individual camera payloads are limited to 32 MiB before decoding.
 `maximum_chunk_bytes`, 48 MiB by default, bounds each MCAP record the exporter
 reads, each chunk's decompressed size and the camera messages buffered across
-overlapping chunks. Chunks whose compression frame and MCAP header disagree on
-size are rejected before decompression. Raise the limit for recordings written
+overlapping chunks. The ordering buffer counts payloads and the storage for
+each message's header, ordering key and vector handle. Empty messages also
+consume space. The limit excludes allocator and tree overhead. Chunks whose
+compression frame and MCAP header disagree on size are rejected before
+decompression. Raise the limit for recordings written
 with larger chunk targets. Recordings without chunk indexes are scanned once for
 record positions, then read in log-time order.
 

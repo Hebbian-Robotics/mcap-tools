@@ -1,46 +1,69 @@
 //! Prepare camera frames independently of the codec and container backend.
-use super::{CameraLimits, CameraReader, MAXIMUM_FRAME_BYTES, RAW_IMAGE_SCHEMAS, VIDEO_SCHEMAS};
-use crate::reader::{ReadError, Result};
+use super::{
+    CameraKind, CameraReader, CameraSource, MAXIMUM_FRAME_BYTES, check_payload, check_video_format,
+};
+use crate::reader::{ReadError, ReadState, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use framekit::{h264::access_units, image};
+use framekit::{
+    h264::access_units,
+    image::{self, ImageCodec, PixelFormat},
+    video_timing::Mp4Timing,
+};
 use serde_json::value::RawValue;
 
-impl CameraLimits {
-    /// Convert seconds once, rounding the lower duration bound up and the upper down.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Positive, saturating conversion to nanoseconds.
-    pub fn from_seconds(minimum: f64, maximum: f64, maximum_fps: f64) -> Result<Self> {
-        if ![minimum, maximum, maximum_fps]
-            .into_iter()
-            .all(|value| value.is_finite() && value > 0.0)
-        {
-            return Err(ReadError::Camera(
-                "video limits must be finite and positive",
-            ));
-        }
-        if minimum > maximum {
-            return Err(ReadError::Camera("video duration limits are reversed"));
-        }
-        let minimum_duration_ns = (minimum * 1e9).ceil() as u64;
-        let maximum_duration_ns = (maximum * 1e9) as u64;
-        if minimum_duration_ns > maximum_duration_ns || minimum * 1e9 >= 2_f64.powi(64) {
-            return Err(ReadError::Camera(
-                "camera duration is outside the export limits",
-            ));
-        }
-        Ok(Self {
-            maximum_frames: (maximum * maximum_fps).ceil() as u64,
-            minimum_duration_ns,
-            maximum_duration_ns,
-            maximum_fps,
-        })
-    }
+pub struct CameraMessage {
+    data: Vec<u8>,
+    format: CameraFormat,
 }
 
-/// Payload and fields supplied by a schema decoder. Raw images require a row stride.
-pub struct CameraMessage {
-    pub data: Vec<u8>,
-    pub encoding: String,
-    pub layout: Option<(u64, u64, u64)>,
+enum CameraFormat {
+    H264,
+    Compressed(ImageCodec),
+    Raw {
+        format: PixelFormat,
+        width: u64,
+        height: u64,
+        step: u64,
+    },
+}
+
+impl CameraMessage {
+    /// Parse the fields supplied by a schema decoder at the adapter boundary.
+    pub fn from_fields(
+        kind: CameraKind,
+        data: Vec<u8>,
+        encoding: &str,
+        layout: Option<(u64, u64, u64)>,
+    ) -> Result<Self> {
+        check_payload(&data)?;
+        let format = match kind {
+            CameraKind::Video => {
+                check_video_format(encoding)?;
+                CameraFormat::H264
+            }
+            CameraKind::Compressed => CameraFormat::Compressed(encoding.parse()?),
+            CameraKind::Raw => {
+                let (width, height, step) = layout.ok_or(ReadError::Camera(
+                    "unsupported raw image pixel format or dimensions",
+                ))?;
+                CameraFormat::Raw {
+                    format: encoding.parse()?,
+                    width,
+                    height,
+                    step,
+                }
+            }
+        };
+        Ok(Self { data, format })
+    }
+
+    fn kind(&self) -> CameraKind {
+        match self.format {
+            CameraFormat::H264 => CameraKind::Video,
+            CameraFormat::Compressed(_) => CameraKind::Compressed,
+            CameraFormat::Raw { .. } => CameraKind::Raw,
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -54,7 +77,7 @@ struct JsonMessage<'a> {
     step: Option<u64>,
 }
 
-fn json_message(bytes: &[u8], raw: bool) -> Result<CameraMessage> {
+fn json_message(bytes: &[u8], kind: CameraKind) -> Result<CameraMessage> {
     // Borrow the encoded field first so a byte array never becomes a tree of JSON values.
     let message: JsonMessage<'_> = serde_json::from_slice(bytes)
         .map_err(|_| ReadError::Camera("invalid JSON camera message"))?;
@@ -74,19 +97,15 @@ fn json_message(bytes: &[u8], raw: bool) -> Result<CameraMessage> {
             .map_err(|_| ReadError::Camera("camera payload array must contain integer bytes"))?,
         _ => return Err(ReadError::Camera("camera message has no byte payload")),
     };
-    Ok(CameraMessage {
-        data,
-        encoding: if raw {
-            message.encoding
-        } else {
-            message.format
-        }
-        .unwrap_or_default(),
-        layout: match (message.width, message.height, message.step) {
-            (Some(width), Some(height), Some(step)) => Some((width, height, step)),
-            _ => None,
-        },
-    })
+    let encoding = match kind {
+        CameraKind::Raw => message.encoding,
+        CameraKind::Video | CameraKind::Compressed => message.format,
+    };
+    let layout = match (message.width, message.height, message.step) {
+        (Some(width), Some(height), Some(step)) => Some((width, height, step)),
+        _ => None,
+    };
+    CameraMessage::from_fields(kind, data, encoding.as_deref().unwrap_or_default(), layout)
 }
 
 pub enum Picture {
@@ -95,165 +114,146 @@ pub enum Picture {
         configuration: Option<Vec<u8>>,
     },
     Compressed {
-        codec: &'static str,
+        codec: ImageCodec,
         decoder_limit: u64,
     },
     Raw {
-        format: &'static str,
+        format: PixelFormat,
         width: u64,
         height: u64,
-        channels: u64,
     },
 }
 
 pub struct PreparedFrame {
     pub data: Vec<u8>,
     pub picture: Picture,
-    pub pts: u64,
-    pub duration: u64,
-    pub elapsed_ms: u64,
-}
-
-enum CameraKind {
-    Video,
-    Raw,
-    Compressed,
+    pub timing: Mp4Timing,
 }
 
 pub struct CameraExport {
     reader: CameraReader,
+    pictures: PictureStream,
+}
+
+struct PictureStream {
     remux: access_units::RemuxState,
     maximum_pixels: u64,
     dimensions: Option<(u64, u64)>,
-    kind: CameraKind,
 }
 
-impl CameraExport {
-    #[must_use]
-    pub fn new(reader: CameraReader, maximum_pixels: u64) -> Self {
-        let name = reader
-            .channel
-            .schema
-            .as_ref()
-            .map_or("", |schema| schema.name.as_str());
-        let kind = if RAW_IMAGE_SCHEMAS.contains(&name) {
-            CameraKind::Raw
-        } else if VIDEO_SCHEMAS.contains(&name) {
-            CameraKind::Video
-        } else {
-            CameraKind::Compressed
-        };
-        Self {
-            reader,
-            maximum_pixels,
-            kind,
-            remux: access_units::RemuxState::default(),
-            dimensions: None,
-        }
-    }
-
-    /// Accept the actual size from the codec before muxing or encoding the picture.
-    pub fn check_size(&mut self, width: u64, height: u64) -> Result<()> {
-        image::check_dimensions(width, height, self.maximum_pixels)?;
+impl PictureStream {
+    fn record_dimensions(&mut self, width: u64, height: u64) -> Result<()> {
         if *self.dimensions.get_or_insert((width, height)) != (width, height) {
             return Err(ReadError::Camera("camera resolution changed during export"));
         }
         Ok(())
     }
 
-    fn prepare(&mut self, message: &mut CameraMessage) -> Result<Picture> {
-        let data = &mut message.data;
-        if data.is_empty() || data.len() > MAXIMUM_FRAME_BYTES {
-            return Err(ReadError::Camera(
-                "camera payload is empty or exceeds the byte limit",
-            ));
-        }
-        if matches!(self.kind, CameraKind::Video) {
-            if message.encoding != "h264" {
-                return Err(ReadError::Camera(
-                    "compressed video must use the h264 format",
-                ));
+    fn prepare(&mut self, message: CameraMessage, timing: Mp4Timing) -> Result<PreparedFrame> {
+        let CameraMessage { mut data, format } = message;
+        let picture = match format {
+            CameraFormat::H264 => {
+                let picture = access_units::inspect(&data)?;
+                let configuration = self.remux.update(&picture)?;
+                let keyframe = picture.unit.is_keyframe;
+                let prefix = picture.repair_prefix();
+                if !prefix.is_empty() {
+                    data.splice(..0, prefix.iter().copied());
+                }
+                Picture::H264 {
+                    keyframe,
+                    configuration,
+                }
             }
-            let picture = access_units::inspect(data)?;
-            let configuration = self.remux.update(&picture)?;
-            let keyframe = picture.unit.is_keyframe;
-            let prefix = picture.repair_prefix();
-            if !prefix.is_empty() {
-                data.splice(..0, prefix.iter().copied());
-            }
-            return Ok(Picture::H264 {
-                keyframe,
-                configuration,
-            });
-        }
-        if matches!(self.kind, CameraKind::Compressed) {
-            let (codec, decoder_limit) =
-                image::compressed_layout(data, &message.encoding, self.maximum_pixels)?;
-            return Ok(Picture::Compressed {
+            CameraFormat::Compressed(codec) => Picture::Compressed {
                 codec,
-                decoder_limit,
-            });
-        }
-        let (width, height, step) = message.layout.ok_or(ReadError::Camera(
-            "unsupported raw image pixel format or dimensions",
-        ))?;
-        let (format, channels) = image::raw_layout(
-            &message.encoding,
-            width,
-            height,
-            step,
-            data.len() as u64,
-            self.maximum_pixels,
-        )?;
-        self.check_size(width, height)?;
-        // Compact padded rows in place so the backend can borrow a contiguous RGB buffer.
-        if step != width * channels {
-            let stride =
-                usize::try_from(step).map_err(|_| ReadError::Camera("invalid image stride"))?;
-            let row = usize::try_from(width * channels)
-                .map_err(|_| ReadError::Camera("invalid image width"))?;
-            let rows = data.len() / stride;
-            for index in 1..rows {
-                data.copy_within(index * stride..index * stride + row, index * row);
+                decoder_limit: codec.decoder_limit(&data, self.maximum_pixels)?,
+            },
+            CameraFormat::Raw {
+                format,
+                width,
+                height,
+                step,
+            } => {
+                format.check_layout(width, height, step, data.len() as u64, self.maximum_pixels)?;
+                self.record_dimensions(width, height)?;
+                // The checked stride and height exactly span the buffer, including row padding.
+                let row_bytes = width * format.channels();
+                if step != row_bytes {
+                    let stride = usize::try_from(step)
+                        .map_err(|_| ReadError::Camera("invalid image stride"))?;
+                    let row = usize::try_from(row_bytes)
+                        .map_err(|_| ReadError::Camera("invalid image width"))?;
+                    let rows = data.len() / stride;
+                    for index in 1..rows {
+                        data.copy_within(index * stride..index * stride + row, index * row);
+                    }
+                    data.truncate(rows * row);
+                }
+                Picture::Raw {
+                    format,
+                    width,
+                    height,
+                }
             }
-            data.truncate(rows * row);
-        }
-        Ok(Picture::Raw {
-            format,
-            width,
-            height,
-            channels,
+        };
+        Ok(PreparedFrame {
+            data,
+            picture,
+            timing,
         })
+    }
+}
+
+impl CameraExport {
+    #[must_use]
+    pub fn new(reader: CameraReader, maximum_pixels: u64) -> Self {
+        Self {
+            reader,
+            pictures: PictureStream {
+                maximum_pixels,
+                remux: access_units::RemuxState::default(),
+                dimensions: None,
+            },
+        }
+    }
+
+    /// Check the actual size from the codec before muxing or encoding the picture.
+    pub fn check_size(&mut self, width: u64, height: u64) -> Result<()> {
+        if matches!(self.reader.state, ReadState::Failed) {
+            return Err(ReadError::Failed);
+        }
+        image::check_dimensions(width, height, self.pictures.maximum_pixels)
+            .map_err(ReadError::from)
+            .and_then(|()| self.pictures.record_dimensions(width, height))
+            .inspect_err(|_| self.reader.state = ReadState::Failed)
     }
 
     /// Only invoke the supplied schema adapter for non-bundled binary message layouts.
+    /// A failed decoder or invalid picture ends the export, even within the final batch.
     pub fn next_batch<E: From<ReadError>>(
         &mut self,
-        mut decode: impl FnMut(&[u8], bool) -> std::result::Result<CameraMessage, E>,
+        mut decode: impl FnMut(&[u8], CameraKind) -> std::result::Result<CameraMessage, E>,
     ) -> std::result::Result<Vec<PreparedFrame>, E> {
-        let raw = matches!(self.kind, CameraKind::Raw);
-        let mut prepared = Vec::new();
-        for frame in self.reader.next_batch()? {
-            let mut message = if self.reader.elementary_video() {
-                CameraMessage {
+        self.reader.map_batch(|frame, source| {
+            let message = match source {
+                CameraSource::Elementary(_) => CameraMessage {
                     data: frame.data,
-                    encoding: "h264".into(),
-                    layout: None,
+                    format: CameraFormat::H264,
+                },
+                CameraSource::Json(kind) => json_message(&frame.data, *kind)?,
+                CameraSource::Adapter(kind) => {
+                    let message = decode(&frame.data, *kind)?;
+                    if message.kind() != *kind {
+                        return Err(ReadError::Camera(
+                            "decoded picture does not match the camera schema",
+                        )
+                        .into());
+                    }
+                    message
                 }
-            } else if self.reader.channel.message_encoding == "json" {
-                json_message(&frame.data, raw)?
-            } else {
-                decode(&frame.data, raw)?
             };
-            let picture = self.prepare(&mut message)?;
-            prepared.push(PreparedFrame {
-                data: message.data,
-                picture,
-                pts: frame.pts,
-                duration: frame.duration,
-                elapsed_ms: frame.elapsed_ms,
-            });
-        }
-        Ok(prepared)
+            Ok(self.pictures.prepare(message, frame.timing)?)
+        })
     }
 }

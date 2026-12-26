@@ -5,13 +5,17 @@ on `memchr` and `thiserror` and accepts borrowed Annex B bytes and unsigned
 nanosecond timestamps. It can be built independently of the parent workspace.
 
 ```rust
-use framekit::video_timing::FrameClock;
+use framekit::video_timing::{FrameClock, Milliseconds, Mp4Ticks, Nanoseconds};
 
-let mut clock = FrameClock::new(1_000_000_000, 10_000_000_000);
-let first = clock.advance(1_040_000_000)?;
-assert_eq!(first.mp4_timing()?, (0, 40_000, 40));
-let last = clock.finish(1, 60.0)?;
-assert_eq!(last.mp4_timing()?, (40_000, 40_000, 80));
+let mut clock = FrameClock::new(Nanoseconds(1_000_000_000), Nanoseconds(10_000_000_000));
+let first = clock.advance(Nanoseconds(1_040_000_000))?.mp4_timing()?;
+assert_eq!(first.pts, Mp4Ticks(0));
+assert_eq!(first.duration, Mp4Ticks(40_000));
+assert_eq!(first.elapsed, Milliseconds(40));
+let last = clock.finish(Nanoseconds(1), 60.0)?.mp4_timing()?;
+assert_eq!(last.pts, Mp4Ticks(40_000));
+assert_eq!(last.duration, Mp4Ticks(40_000));
+assert_eq!(last.elapsed, Milliseconds(80));
 # Ok::<(), framekit::video_timing::TimingError>(())
 ```
 

@@ -1,4 +1,9 @@
-use framekit::{h264::access_units, video_timing};
+#![forbid(unsafe_code)]
+
+use framekit::{
+    h264::access_units,
+    video_timing::{self, Nanoseconds},
+};
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
 
 // Bind the type to its actual import location in standalone and embedded wheels.
@@ -165,7 +170,7 @@ fn frame_interval(
     interval: Result<video_timing::FrameInterval, video_timing::TimingError>,
 ) -> PyResult<(u64, u64)> {
     interval
-        .map(|frame| (frame.timestamp_ns, frame.duration_ns))
+        .map(|frame| (frame.timestamp.0, frame.duration.0))
         .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
@@ -173,25 +178,29 @@ fn frame_interval(
 impl NativeFrameClock {
     #[new]
     fn new(start_ns: u64, maximum_duration_ns: u64) -> Self {
-        Self(video_timing::FrameClock::new(start_ns, maximum_duration_ns))
+        Self(video_timing::FrameClock::new(
+            Nanoseconds(start_ns),
+            Nanoseconds(maximum_duration_ns),
+        ))
     }
 
     fn advance(&mut self, timestamp_ns: u64) -> PyResult<(u64, u64)> {
-        frame_interval(self.0.advance(timestamp_ns))
+        frame_interval(self.0.advance(Nanoseconds(timestamp_ns)))
     }
 
     fn finish(&self, minimum_duration_ns: u64, maximum_fps: f64) -> PyResult<(u64, u64)> {
-        frame_interval(self.0.finish(minimum_duration_ns, maximum_fps))
+        frame_interval(self.0.finish(Nanoseconds(minimum_duration_ns), maximum_fps))
     }
 }
 
 #[pyfunction]
 fn mp4_timing(timestamp_ns: u64, duration_ns: u64) -> PyResult<(u64, u64, u64)> {
     video_timing::FrameInterval {
-        timestamp_ns,
-        duration_ns,
+        timestamp: Nanoseconds(timestamp_ns),
+        duration: Nanoseconds(duration_ns),
     }
     .mp4_timing()
+    .map(|timing| (timing.pts.0, timing.duration.0, timing.elapsed.0))
     .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 

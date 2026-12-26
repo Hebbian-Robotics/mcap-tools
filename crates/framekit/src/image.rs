@@ -73,18 +73,46 @@ fn jpeg_limit(data: &[u8], maximum_pixels: u64) -> Result<u64, ImageError> {
     Ok(limit)
 }
 
-pub fn compressed_layout(
-    data: &[u8],
-    format: &str,
-    maximum_pixels: u64,
-) -> Result<(&'static str, u64), ImageError> {
-    let encoding = format.to_ascii_lowercase();
-    if encoding.contains("jpeg") || encoding.contains("jpg") {
-        return Ok(("mjpeg", jpeg_limit(data, maximum_pixels)?));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageCodec {
+    Jpeg,
+    Png,
+}
+
+impl std::str::FromStr for ImageCodec {
+    type Err = ImageError;
+
+    fn from_str(format: &str) -> Result<Self, Self::Err> {
+        // ROS compressed image strings can also contain the original pixel encoding.
+        let encoding = format.to_ascii_lowercase();
+        if encoding.contains("jpeg") || encoding.contains("jpg") {
+            Ok(Self::Jpeg)
+        } else if encoding.contains("png") {
+            Ok(Self::Png)
+        } else {
+            Err(ImageError::Invalid("unsupported compressed image format"))
+        }
     }
-    if !encoding.contains("png") {
-        return Err(ImageError::Invalid("unsupported compressed image format"));
+}
+
+impl ImageCodec {
+    #[must_use]
+    pub fn ffmpeg_name(self) -> &'static str {
+        match self {
+            Self::Jpeg => "mjpeg",
+            Self::Png => "png",
+        }
     }
+
+    pub fn decoder_limit(self, data: &[u8], maximum_pixels: u64) -> Result<u64, ImageError> {
+        match self {
+            Self::Jpeg => jpeg_limit(data, maximum_pixels),
+            Self::Png => png_limit(data, maximum_pixels),
+        }
+    }
+}
+
+fn png_limit(data: &[u8], maximum_pixels: u64) -> Result<u64, ImageError> {
     let Some(header) = data
         .strip_prefix(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
         .and_then(|rest| rest.first_chunk::<8>())
@@ -94,14 +122,88 @@ pub fn compressed_layout(
         ));
     };
     let (dimensions, _) = header.as_chunks::<4>();
+    decoder_limit(
+        u32::from_be_bytes(dimensions[0]).into(),
+        u32::from_be_bytes(dimensions[1]).into(),
+        maximum_pixels,
+    )
+}
+
+pub fn compressed_layout(
+    data: &[u8],
+    format: &str,
+    maximum_pixels: u64,
+) -> Result<(&'static str, u64), ImageError> {
+    let codec: ImageCodec = format.parse()?;
     Ok((
-        "png",
-        decoder_limit(
-            u32::from_be_bytes(dimensions[0]).into(),
-            u32::from_be_bytes(dimensions[1]).into(),
-            maximum_pixels,
-        )?,
+        codec.ffmpeg_name(),
+        codec.decoder_limit(data, maximum_pixels)?,
     ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelFormat {
+    Rgb,
+    Bgr,
+    Rgba,
+    Bgra,
+    Gray,
+}
+
+impl std::str::FromStr for PixelFormat {
+    type Err = ImageError;
+
+    fn from_str(encoding: &str) -> Result<Self, Self::Err> {
+        match encoding {
+            "rgb8" => Ok(Self::Rgb),
+            "bgr8" => Ok(Self::Bgr),
+            "rgba8" => Ok(Self::Rgba),
+            "bgra8" => Ok(Self::Bgra),
+            "mono8" => Ok(Self::Gray),
+            _ => Err(ImageError::Invalid(
+                "unsupported raw image pixel format or dimensions",
+            )),
+        }
+    }
+}
+
+impl PixelFormat {
+    #[must_use]
+    pub fn ffmpeg_name(self) -> &'static str {
+        match self {
+            Self::Rgb => "rgb24",
+            Self::Bgr => "bgr24",
+            Self::Rgba => "rgba",
+            Self::Bgra => "bgra",
+            Self::Gray => "gray",
+        }
+    }
+
+    #[must_use]
+    pub fn channels(self) -> u64 {
+        match self {
+            Self::Rgb | Self::Bgr => 3,
+            Self::Rgba | Self::Bgra => 4,
+            Self::Gray => 1,
+        }
+    }
+
+    pub fn check_layout(
+        self,
+        width: u64,
+        height: u64,
+        step: u64,
+        size: u64,
+        maximum_pixels: u64,
+    ) -> Result<(), ImageError> {
+        check_dimensions(width, height, maximum_pixels)?;
+        if width > step / self.channels() || step.checked_mul(height) != Some(size) {
+            return Err(ImageError::Invalid(
+                "raw image stride and dimensions do not match its payload",
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub fn raw_layout(
@@ -112,23 +214,7 @@ pub fn raw_layout(
     size: u64,
     maximum_pixels: u64,
 ) -> Result<(&'static str, u64), ImageError> {
-    let (format, channels) = match encoding {
-        "rgb8" => ("rgb24", 3),
-        "bgr8" => ("bgr24", 3),
-        "rgba8" => ("rgba", 4),
-        "bgra8" => ("bgra", 4),
-        "mono8" => ("gray", 1),
-        _ => {
-            return Err(ImageError::Invalid(
-                "unsupported raw image pixel format or dimensions",
-            ));
-        }
-    };
-    check_dimensions(width, height, maximum_pixels)?;
-    if width > step / channels || step.checked_mul(height) != Some(size) {
-        return Err(ImageError::Invalid(
-            "raw image stride and dimensions do not match its payload",
-        ));
-    }
-    Ok((format, channels))
+    let format: PixelFormat = encoding.parse()?;
+    format.check_layout(width, height, step, size, maximum_pixels)?;
+    Ok((format.ffmpeg_name(), format.channels()))
 }
