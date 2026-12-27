@@ -55,7 +55,12 @@ one ABI3 wheel on each of Linux, macOS, and Windows using Python 3.12. Each job
 installs its wheel into separate Python 3.12 and 3.15 environments for the full
 Python suite and smoke-tests the base install on both versions. Rust formatting,
 Clippy, dependency checks, and Python static checks run once on Linux. Rust
-tests run on each OS.
+tests run on each OS while uv prepares the Python 3.15 environment.
+Jog runs trusted Linux x64 checks and distribution builds. GitHub hosts
+fork checks, ARM builds, macOS, Windows and PyPI publishing. Pushes and pull
+requests use Intel macOS. Manual runs can use Apple Silicon.
+Dev and test builds omit debug symbols to reduce the build cache size.
+
 Push and pull-request validation builds the wheel with Cargo's dev profile
 to avoid release optimization and reuse Rust test dependencies where compiler
 flags match. Manual workflow runs always exercise the full matrix with

@@ -24,7 +24,7 @@ jobs:
           - {os: macos-latest, target: x86_64-apple-darwin, manylinux: auto}
           - {os: macos-latest, target: aarch64-apple-darwin, manylinux: auto}
           - {os: windows-latest, target: x86_64-pc-windows-msvc, manylinux: auto}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ !github.event.repository.fork && matrix.os == 'ubuntu-latest' && 'jog-4vcpu' || matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -55,7 +55,7 @@ jobs:
           if-no-files-found: error
 
   source:
-    runs-on: ubuntu-latest
+    runs-on: ${{ !github.event.repository.fork && 'jog' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
