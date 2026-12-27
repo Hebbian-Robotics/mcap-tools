@@ -11,6 +11,9 @@ on:
         default: true
 permissions:
   contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 concurrency:
   group: validate-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
@@ -28,6 +31,7 @@ jobs:
       docs: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.docs == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'push'
         with:
           persist-credentials: false
       - name: Select Linux runners
@@ -59,6 +63,7 @@ jobs:
           printf 'light_runner=%s\ncompile_runner=%s\n' "$light_runner" "$compile_runner" >> "$GITHUB_OUTPUT"
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
+        if: github.event_name != 'workflow_dispatch'
         with:
           base: ${{ github.ref }}
           predicate-quantifier: some-with-excludes
@@ -171,7 +176,18 @@ jobs:
           key: ${{ matrix.os }}-python-3.12
           env-vars: CARGO CC CFLAGS CXX CMAKE RUST PYO3
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test --all-features --locked
+      - name: Test Rust while preparing Python 3.15 dependencies
+        shell: bash
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/mcap-python-3.15
+        run: |
+          # A cold Python 3.15 environment can require compiling lz4 from source.
+          uv sync --locked --python 3.15 --no-install-project &
+          dependency_install_pid=$!
+          rust_status=0
+          cargo test --all-features --locked || rust_status=$?
+          wait "$dependency_install_pid"
+          exit "$rust_status"
       - name: Build the ABI3 wheel
         id: wheel
         env:
@@ -191,7 +207,6 @@ jobs:
           UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/mcap-python-3.15
         shell: bash
         run: |
-          uv sync --locked --python 3.15 --no-install-project
           uv pip install --python "$UV_PROJECT_ENVIRONMENT" --no-deps dist/*.whl
           uv run --no-sync --python 3.15 python -m pytest -q
       - name: Smoke-test the wheel without video extras
