@@ -7,7 +7,7 @@ indexed readers can select the data they need. Built on the official Rust
 
 - `GroupedWriter` and `WriterOptions`: per-group chunk targets, optional
   age-based flushing, zstd or uncompressed chunks, metadata and attachments.
-- `messages`: ROS 2 `sensor_msgs/msg/JointState` CDR encoding, `CompressedVideo`
+- `messages`: ROS 2 `sensor_msgs/msg/JointState` CDR encoding and batch decoding, `CompressedVideo`
   encoding as Foxglove protobuf or ROS 2 CDR, and `CompressedVideoCodec` for
   reading and rewriting a channel's video messages through its schema.
 - `h264::access_units` splits Annex B streams at delimiters and inspects
@@ -42,6 +42,14 @@ until the selected range ends. The file must have a summary. If it has no chunk
 indexes, the reader scans the data section for record positions. The ordering
 buffer charges each message's payload, header, vector handle and ordering key
 against the chunk byte limit, including messages with empty payloads.
+
+For standard ROS 2 joint data, `Recording::joint_state_channel(id, start_ns, end_ns)`
+uses an inclusive start and an optional exclusive end. It returns `Ok(None)`
+for an unsupported layout. The snapshot retains timestamps and payloads until
+dropped. Feed each payload to `messages::joint_state::JointStateBatch::push`
+to collect native-endian numeric columns. For bounded streaming, use
+`messages::joint_state::supports_schema` on a CDR channel's `ros2msg`
+schema and feed `next_message()` payloads into batches of your chosen size.
 
 For video export, construct `reader::camera::CameraLimits` with `from_seconds`.
 Pass the limits to `CameraReader::new` to select a camera and read batches of

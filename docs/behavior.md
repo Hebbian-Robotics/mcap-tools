@@ -27,8 +27,8 @@ The upstream writer owns format serialization; use the
 
 Message helpers encode ROS 2 `JointState` CDR and `CompressedVideo` as Foxglove
 protobuf or ROS 2 `foxglove_msgs/msg/CompressedVideo` CDR.
-A `JointState` always carries positions; velocities and efforts are each either
-omitted or given once per joint.
+`encode_joint_state` requires a position for each joint. Velocities and
+efforts can each be omitted or supplied once per joint.
 
 `CompressedVideoCodec` reads and rewrites the video messages of one channel. Create
 it from the channel's `message_encoding` and its schema's encoding, name and data.
@@ -42,6 +42,46 @@ it from the channel's `message_encoding` and its schema's encoding, name and dat
 - Replacing a payload keeps the stored bytes of every other field, including
   fields outside the standard schema, and keeps a CDR message's byte order.
 - A protobuf message without a timestamp decodes to no timestamp.
+
+## Read numeric JointState data
+
+Use `hebbian_mcap.read_joint_state_channel(path, channel_id)` to read one
+ROS 2 channel by its numeric MCAP ID. The MCAP summary must list the
+channel. The reader expects CDR messages and a standard
+`sensor_msgs/msg/JointState` or `sensor_msgs/JointState` definition
+in a `ros2msg` schema. It returns `None` for other encodings or layouts so
+you can choose a different decoder. An unknown channel ID or a corrupt
+MCAP record raises `ValueError`.
+
+Optional `start_ns` and `end_ns` select MCAP log times in the half-open
+interval `[start_ns, end_ns)`. The returned `JointStateChannel` holds the
+selected messages in log-time order, including repeated timestamps.
+`len(channel)` is zero if no messages match. The `maximum_chunk_bytes`
+limit (256 MiB by default) bounds individual records, decompressed chunks,
+and the ordering buffer. Exceeding this limit raises `BufferError`. Use a
+time window to limit the total data retained.
+
+`channel.log_times` and `channel.publish_times` are native-endian `uint64`
+byte buffers in nanoseconds. `channel.raw()` returns the CDR payloads as
+`list[bytes]`. Both timestamps and raw payloads remain available if
+`channel.decode()` raises `ValueError` for malformed CDR. If you already
+have standard JointState payloads, `hebbian_mcap.decode_joint_states(payloads)`
+decodes them in the order supplied.
+
+Both decoders return a `JointStateBatch` with `position`, `velocity`, and
+`effort` columns. Each column stores native-endian `float64` values and
+`int32` offsets measured in elements. Offsets begin at zero and include one
+end offset per message. Equal adjacent offsets represent an empty array.
+For example, to read positions for each selected message without NumPy,
+use Python's `memoryview`.
+
+```python
+positions = channel.decode().position
+offsets = memoryview(positions.offsets).cast("i")
+values = memoryview(positions.values).cast("d")
+for index in range(len(channel)):
+    print(values[offsets[index] : offsets[index + 1]].tolist())
+```
 
 ## H.264 picture inspection
 

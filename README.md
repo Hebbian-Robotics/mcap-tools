@@ -1,4 +1,4 @@
-# MCAP Tools: Rust and Python writing and video export
+# MCAP Tools for Rust and Python
 
 [![CI](https://github.com/Hebbian-Robotics/mcap-tools/actions/workflows/ci.yml/badge.svg)](https://github.com/Hebbian-Robotics/mcap-tools/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/hebbian-mcap)](https://pypi.org/project/hebbian-mcap/)
@@ -37,8 +37,17 @@ metadata and attachments are preserved. Python path outputs are published
 atomically; caller-owned streams stay open.
 
 See the [writer behavior reference](https://github.com/Hebbian-Robotics/mcap-tools/blob/main/docs/behavior.md#grouped-writer) for timestamps,
-flush rules and lifecycle. For reading, use the official
-[Python MCAP reader](https://mcap.dev/docs/python/mcap-apidoc/mcap.reader).
+flush rules and lifecycle. Use the official
+[Python MCAP reader](https://mcap.dev/docs/python/mcap-apidoc/mcap.reader)
+for general-purpose message iteration.
+
+## Read numeric joint data
+
+The source build includes a batch reader for ROS 2 `JointState` channels.
+Pass an MCAP channel ID and an optional log-time window. Read the
+[position, velocity and effort buffers](docs/behavior.md#read-numeric-jointstate-data)
+using Python's `memoryview`, NumPy or Arrow. The base package requires
+neither NumPy nor Arrow.
 
 ## Read and rewrite video messages
 

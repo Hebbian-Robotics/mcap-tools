@@ -25,7 +25,7 @@ fn validate_zstd_frames(mut data: &[u8], size: u64, limit: usize) -> Result<()> 
             return Err(ReadError::Invalid("invalid zstd frame header"));
         };
         if header.windowSize > limit.clamp(1024, 1 << 31) as u64 {
-            return Err(ReadError::Invalid(
+            return Err(ReadError::BufferLimit(
                 "zstd window exceeds the chunk byte limit",
             ));
         }
@@ -49,7 +49,7 @@ fn validate_zstd_frames(mut data: &[u8], size: u64, limit: usize) -> Result<()> 
 pub(super) fn unpack(header: &ChunkHeader, data: &[u8], limit: usize) -> Result<Vec<u8>> {
     let size = header.uncompressed_size;
     if size > limit as u64 {
-        return Err(ReadError::Invalid(
+        return Err(ReadError::BufferLimit(
             "MCAP chunk exceeds the chunk byte limit",
         ));
     }

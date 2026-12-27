@@ -1,6 +1,8 @@
 //! Seekable, bounded reads of a channel in MCAP log-time order.
 pub mod camera;
 mod chunk;
+mod joint_state;
+pub use joint_state::JointStateChannel;
 #[cfg(test)]
 mod tests;
 use mcap::{
@@ -22,6 +24,8 @@ pub enum ReadError {
     Failed,
     #[error("Invalid MCAP recording: {0}")]
     Invalid(&'static str),
+    #[error("{0}")]
+    BufferLimit(&'static str),
     #[error("Invalid MCAP recording: {0}")]
     Format(#[from] mcap::McapError),
     #[error("Invalid MCAP recording: {0}")]
@@ -76,7 +80,7 @@ fn summary(file: &mut BufReader<File>, length: u64, limit: usize) -> Result<Summ
         }
     }
     reader.finish().ok_or(ReadError::Invalid(
-        "camera export requires an indexed MCAP file",
+        "channel reads require an indexed MCAP file",
     ))
 }
 
@@ -88,7 +92,7 @@ fn envelope(source: &mut impl Read, remaining: u64, limit: usize) -> Result<(u8,
     source.read_exact(&mut length)?;
     let size = u64::from_le_bytes(length);
     if size > limit as u64 {
-        return Err(ReadError::Invalid(
+        return Err(ReadError::BufferLimit(
             "MCAP record exceeds the chunk byte limit",
         ));
     }
@@ -208,7 +212,6 @@ impl Recording {
             window,
             positions: positions.into_iter(),
             pending: BTreeMap::new(),
-            arrival: 0,
             buffered_bytes: 0,
         };
         Ok(ChannelReader(ReadState::Reading(Box::new(cursor))))
@@ -235,7 +238,9 @@ impl ChannelReader {
     }
 }
 
-type MessageOrder = (u64, u64);
+// Chunks load in minimum-time order, which can differ from file order.
+// Break ties by file offset, then by record position within the chunk.
+type MessageOrder = (u64, u64, usize);
 type BufferedMessage = (MessageHeader, Vec<u8>);
 
 // Charge each entry's ordering key and message fields, even for empty payloads.
@@ -250,23 +255,29 @@ struct ChannelCursor {
     window: RangeInclusive<u64>,
     positions: std::vec::IntoIter<Position>,
     pending: BTreeMap<MessageOrder, BufferedMessage>,
-    arrival: u64,
     buffered_bytes: usize,
 }
 
 impl ChannelCursor {
-    fn enqueue(&mut self, header: MessageHeader, data: &[u8]) -> Result<()> {
+    fn enqueue(
+        &mut self,
+        offset: u64,
+        record_offset: usize,
+        header: MessageHeader,
+        data: &[u8],
+    ) -> Result<()> {
         if header.channel_id == self.channel && self.window.contains(&header.log_time) {
             let bytes = buffered_message_bytes(data);
             if bytes > self.recording.limit - self.buffered_bytes {
-                return Err(ReadError::Invalid(
-                    "overlapping camera chunks exceed the chunk byte limit",
+                return Err(ReadError::BufferLimit(
+                    "overlapping chunks exceed the chunk byte limit",
                 ));
             }
             self.buffered_bytes += bytes;
-            self.pending
-                .insert((header.log_time, self.arrival), (header, data.to_vec()));
-            self.arrival += 1;
+            self.pending.insert(
+                (header.log_time, offset, record_offset),
+                (header, data.to_vec()),
+            );
         }
         Ok(())
     }
@@ -278,11 +289,12 @@ impl ChannelCursor {
             return Err(ReadError::Invalid("expected a chunk or message"));
         }
         match mcap::parse_record(opcode, &body)? {
-            Record::Message { header, data } => self.enqueue(header, &data)?,
+            Record::Message { header, data } => self.enqueue(offset, 0, header, &data)?,
             Record::Chunk { header, data } => {
                 let unpacked = chunk::unpack(&header, &data, self.recording.limit)?;
                 let mut records = unpacked.as_slice();
                 while !records.is_empty() {
+                    let record_offset = unpacked.len() - records.len();
                     let remaining = records.len() as u64;
                     let (opcode, size) = envelope(&mut records, remaining, self.recording.limit)?;
                     let (body, rest) = records.split_at(size);
@@ -290,7 +302,7 @@ impl ChannelCursor {
                     if opcode == op::MESSAGE
                         && let Record::Message { header, data } = mcap::parse_record(opcode, body)?
                     {
-                        self.enqueue(header, &data)?;
+                        self.enqueue(offset, record_offset, header, &data)?;
                     }
                 }
             }
@@ -305,7 +317,7 @@ impl ChannelCursor {
             if self
                 .pending
                 .first_key_value()
-                .is_some_and(|(&(time, _), _)| time < start)
+                .is_some_and(|(&(time, ..), _)| time < start)
             {
                 break;
             }
