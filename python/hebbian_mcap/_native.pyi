@@ -153,3 +153,39 @@ class NativeRemuxState:
 VIDEO_SCHEMAS: list[str]
 COMPRESSED_IMAGE_SCHEMAS: list[str]
 RAW_IMAGE_SCHEMAS: list[str]
+
+@final
+class JointStateColumn:
+    @property
+    def offsets(self) -> bytes: ...
+    @property
+    def values(self) -> bytes: ...
+
+@final
+class JointStateBatch:
+    @property
+    def position(self) -> JointStateColumn: ...
+    @property
+    def velocity(self) -> JointStateColumn: ...
+    @property
+    def effort(self) -> JointStateColumn: ...
+
+@final
+class JointStateChannel:
+    def __len__(self) -> int: ...
+    @property
+    def log_times(self) -> bytes: ...
+    @property
+    def publish_times(self) -> bytes: ...
+    def raw(self) -> list[bytes]: ...
+    def decode(self) -> JointStateBatch: ...
+
+def read_joint_state_channel(
+    path: Path | str,
+    channel_id: int,
+    *,
+    start_ns: int = 0,
+    end_ns: int | None = None,
+    maximum_chunk_bytes: int = 268435456,
+) -> JointStateChannel | None: ...
+def decode_joint_states(payloads: list[bytes]) -> JointStateBatch: ...

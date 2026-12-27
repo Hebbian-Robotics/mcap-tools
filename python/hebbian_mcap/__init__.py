@@ -8,8 +8,13 @@ from hebbian_mcap._native import (
     ROS2_COMPRESSED_VIDEO_SCHEMA_NAME,
     CompressedVideo,
     CompressedVideoCodec,
+    JointStateBatch,
+    JointStateChannel,
+    JointStateColumn,
+    decode_joint_states,
     encode_compressed_video,
     encode_joint_state,
+    read_joint_state_channel,
 )
 from hebbian_mcap._writer import (
     DEFAULT_CHUNK_SIZE_BYTES,
@@ -33,7 +38,12 @@ __all__ = [
     "CompressedVideoCodec",
     "CompressionType",
     "GroupedMcapWriter",
+    "JointStateBatch",
+    "JointStateChannel",
+    "JointStateColumn",
     "SchemaId",
+    "decode_joint_states",
     "encode_compressed_video",
     "encode_joint_state",
+    "read_joint_state_channel",
 ]

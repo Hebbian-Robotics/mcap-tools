@@ -660,7 +660,7 @@ def test_overlapping_chunks_share_the_chunk_byte_limit(tmp_path: Path) -> None:
     chunk_sizes = [chunk.uncompressed_size for chunk in summary.chunk_indexes]
     assert len(chunk_sizes) == 3
 
-    with pytest.raises(McapMediaError, match="overlapping camera chunks exceed"):
+    with pytest.raises(McapMediaError, match="overlapping chunks exceed"):
         export_mcap_camera(
             source,
             tmp_path / "camera.mp4",

@@ -48,8 +48,8 @@ fn empty_payloads_consume_buffer_space_and_failure_is_terminal() -> Result<()> {
     );
     assert!(matches!(
         reader.next_message(),
-        Err(ReadError::Invalid(
-            "overlapping camera chunks exceed the chunk byte limit"
+        Err(ReadError::BufferLimit(
+            "overlapping chunks exceed the chunk byte limit"
         ))
     ));
     assert!(matches!(reader.next_message(), Err(ReadError::Failed)));
@@ -157,5 +157,23 @@ fn size_rejection_after_the_last_batch_ends_the_export() -> Result<()> {
         Err(ReadError::Camera("camera resolution changed during export"))
     ));
     assert!(matches!(export.check_size(1, 1), Err(ReadError::Failed)));
+    Ok(())
+}
+
+#[test]
+fn equal_times_follow_file_order_even_if_the_second_chunk_starts_earlier() -> Result<()> {
+    let (recording, channel) = recording_with_chunks(
+        &[
+            &[(5, b"first")],
+            &[(1, b"earliest"), (5, b"second"), (5, b"third")],
+        ],
+        4096,
+    )?;
+    let mut reader = recording.channel(channel, 5..=5)?;
+    let mut payloads = Vec::new();
+    while let Some((_, payload)) = reader.next_message()? {
+        payloads.push(payload);
+    }
+    assert_eq!(payloads, [b"first".as_slice(), b"second", b"third"]);
     Ok(())
 }

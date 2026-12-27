@@ -1,5 +1,6 @@
 //! Thin Python transport adapter; all MCAP serialization lives in the Rust core.
 mod camera;
+mod joint_state;
 mod writer;
 use hebbian_mcap::{
     WriterOptions,
@@ -122,6 +123,7 @@ fn native_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("DEFAULT_LIBRARY_IDENTIFIER", defaults.library)?;
     framekit_native::register(module)?;
     camera::register(module)?;
+    joint_state::register(module)?;
     module.add_class::<writer::NativeWriter>()?;
     module.add_function(wrap_pyfunction!(encode_compressed_video, module)?)?;
     module.add_function(wrap_pyfunction!(encode_joint_state, module)?)?;

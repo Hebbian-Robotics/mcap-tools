@@ -123,6 +123,20 @@ impl<'message> CdrReader<'message> {
         self.body.len().saturating_sub(self.position)
     }
 
+    pub(crate) fn needs_byte_swap(&self) -> bool {
+        self.big_endian != cfg!(target_endian = "big")
+    }
+
+    pub(crate) fn finish(self) -> Result<(), MessageError> {
+        // The low two bits of the encapsulation options count trailing padding.
+        if self.remaining() != usize::from(self.header[3] & 3) {
+            return Err(MessageError::Cdr(
+                "unexpected bytes or missing padding after the message",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn take(&mut self, length: usize) -> Result<&'message [u8], MessageError> {
         let end = self
             .position
@@ -164,15 +178,33 @@ impl<'message> CdrReader<'message> {
         let length = usize::try_from(self.read_u32()?).map_err(|_| TRUNCATED)?;
         self.take(length)
     }
+
+    pub(crate) fn read_string(&mut self) -> Result<&'message str, MessageError> {
+        borrowed_string_text(self.read_bytes()?)
+    }
+
+    /// A float64 sequence in wire byte order. Empty sequences have no alignment padding.
+    pub(crate) fn read_doubles(&mut self) -> Result<&'message [u8], MessageError> {
+        let count = usize::try_from(self.read_u32()?).map_err(|_| TRUNCATED)?;
+        if count == 0 {
+            return Ok(&[]);
+        }
+        let length = count.checked_mul(size_of::<f64>()).ok_or(TRUNCATED)?;
+        self.take_aligned(size_of::<f64>(), length)
+    }
 }
 
 /// The text of a stored CDR string. Serializers differ on whether an empty
 /// string stores its terminator.
 pub(crate) fn string_text(stored: &[u8]) -> Result<String, MessageError> {
+    borrowed_string_text(stored).map(str::to_owned)
+}
+
+fn borrowed_string_text(stored: &[u8]) -> Result<&str, MessageError> {
     let text = match stored {
         [] => stored,
         [text @ .., 0] if !text.contains(&0) => text,
         _ => return Err(MessageError::Cdr("string has an invalid NUL terminator")),
     };
-    String::from_utf8(text.to_vec()).map_err(|_| MessageError::Cdr("string is not UTF-8"))
+    str::from_utf8(text).map_err(|_| MessageError::Cdr("string is not UTF-8"))
 }

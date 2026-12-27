@@ -22,6 +22,7 @@ pub(crate) enum PrimitiveKind {
     Uint8,
     Int32,
     Uint32,
+    Float64,
     // For fields the codec copies without interpreting the value, only alignment matters.
     Other { size: usize },
 }
@@ -31,6 +32,7 @@ impl PrimitiveKind {
         match self {
             Self::Uint8 => 1,
             Self::Int32 | Self::Uint32 => 4,
+            Self::Float64 => 8,
             Self::Other { size } => size,
         }
     }
@@ -50,7 +52,7 @@ pub(crate) struct Field {
     pub(crate) arity: Arity,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct MessageDefinitions {
     root: String,
     fields_by_type: HashMap<String, Vec<Field>>,
@@ -73,10 +75,11 @@ fn primitive_kind(name: &str) -> Option<PrimitiveKind> {
         "uint8" => Some(PrimitiveKind::Uint8),
         "int32" => Some(PrimitiveKind::Int32),
         "uint32" => Some(PrimitiveKind::Uint32),
+        "float64" => Some(PrimitiveKind::Float64),
         "bool" | "byte" | "char" | "int8" => Some(PrimitiveKind::Other { size: 1 }),
         "int16" | "uint16" => Some(PrimitiveKind::Other { size: 2 }),
         "float32" => Some(PrimitiveKind::Other { size: 4 }),
-        "int64" | "uint64" | "float64" => Some(PrimitiveKind::Other { size: 8 }),
+        "int64" | "uint64" => Some(PrimitiveKind::Other { size: 8 }),
         _ => None,
     }
 }
