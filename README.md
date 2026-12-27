@@ -12,7 +12,7 @@ project, not an official Foxglove product.
 ## Install
 
 ```sh
-uv add 'hebbian-mcap==0.2.0'
+uv add 'hebbian-mcap==0.2.1'
 ```
 
 Prebuilt CPython 3.12+ wheels support Linux (glibc 2.17+, x86_64/aarch64),
@@ -43,7 +43,7 @@ for general-purpose message iteration.
 
 ## Read numeric joint data
 
-The source build includes a batch reader for ROS 2 `JointState` channels.
+Version `0.2.1` includes a batch reader for ROS 2 `JointState` channels.
 Pass an MCAP channel ID and an optional log-time window. Read the
 [position, velocity and effort buffers](docs/behavior.md#read-numeric-jointstate-data)
 using Python's `memoryview`, NumPy or Arrow. The base package requires
@@ -71,7 +71,7 @@ through the channel's schema, so fields a recorder added are preserved. See
 Install the video extra, then select a camera topic:
 
 ```sh
-uv add 'hebbian-mcap[video]==0.2.0'
+uv add 'hebbian-mcap[video]==0.2.1'
 mcap-export recording.mcap front.mp4 --topic /cameras/front/video
 ```
 

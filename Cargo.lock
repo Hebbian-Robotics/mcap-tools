@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "hebbian-mcap"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "crc32fast",
@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "hebbian-mcap-python"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "framekit-python",
  "hebbian-mcap",
