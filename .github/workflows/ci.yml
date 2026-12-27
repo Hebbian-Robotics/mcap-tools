@@ -19,15 +19,14 @@ concurrency:
   cancel-in-progress: true
 jobs:
   changes:
-    # Jog accepts trusted same-repository pull requests, pushes and manual runs.
+    # Private org members can appear as CONTRIBUTOR. Require a local branch
+    # and let Jog verify write access for the PR author and triggering actors.
     runs-on: &light_runner >-
       ${{ !github.event.repository.fork &&
           (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
            (github.event_name == 'pull_request' &&
-            github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id &&
-            (github.actor == 'dependabot[bot]' ||
-             (!endsWith(github.actor, '[bot]') &&
-              contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)))))
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            (github.actor == 'dependabot[bot]' || !endsWith(github.actor, '[bot]'))))
           && 'jog' || 'ubuntu-latest' }}
     permissions:
       contents: read
