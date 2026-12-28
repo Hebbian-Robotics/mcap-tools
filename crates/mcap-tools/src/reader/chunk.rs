@@ -2,19 +2,7 @@ use super::{ReadError, Result};
 use mcap::records::ChunkHeader;
 use std::io::Read;
 
-fn decompress(decoder: impl Read, size: u64, overflow: &'static str) -> Result<Vec<u8>> {
-    let mut output = Vec::new();
-    decoder
-        .take(size.saturating_add(1))
-        .read_to_end(&mut output)?;
-    if output.len() as u64 > size {
-        return Err(ReadError::Invalid(overflow));
-    }
-    Ok(output)
-}
-
-// The streaming decoder accepts concatenated frames. Its window_log_max option
-// rounds to powers of two, so check each exact window size before decoding.
+// Check each frame's declared window and total size before decoding.
 fn validate_zstd_frames(mut data: &[u8], size: u64, limit: usize) -> Result<()> {
     use zstd::zstd_safe::{
         CONTENTSIZE_UNKNOWN, FrameHeaderStatus, find_frame_compressed_size, get_frame_header,
@@ -46,19 +34,39 @@ fn validate_zstd_frames(mut data: &[u8], size: u64, limit: usize) -> Result<()> 
     Ok(())
 }
 
-pub(super) fn unpack(header: &ChunkHeader, data: &[u8], limit: usize) -> Result<Vec<u8>> {
+pub(super) fn unpack(
+    header: &ChunkHeader,
+    data: &[u8],
+    limit: usize,
+    output: &mut Vec<u8>,
+) -> Result<()> {
     let size = header.uncompressed_size;
     if size > limit as u64 {
         return Err(ReadError::BufferLimit(
             "MCAP chunk exceeds the chunk byte limit",
         ));
     }
-    let output = match header.compression.as_str() {
+    output.clear();
+    match header.compression.as_str() {
         "zstd" => {
             validate_zstd_frames(data, size, limit)?;
-            let mut decoder = zstd::Decoder::new(data)?;
-            decoder.window_log_max(limit.clamp(1024, 1 << 31).next_power_of_two().ilog2())?;
-            decompress(decoder, size, "zstd chunk expands beyond its declared size")?
+            let length =
+                usize::try_from(size).map_err(|_| ReadError::BufferLimit("chunk too large"))?;
+            output
+                .try_reserve_exact(length)
+                .map_err(|_| ReadError::BufferLimit("cannot allocate chunk"))?;
+            let decoded = zstd::bulk::Decompressor::default()
+                .decompress_to_buffer(data, output)
+                .map_err(|_| {
+                    ReadError::Invalid(
+                        "zstd chunk expands beyond its declared size or is malformed",
+                    )
+                })?;
+            if decoded > length {
+                return Err(ReadError::Invalid(
+                    "zstd chunk expands beyond its declared size",
+                ));
+            }
         }
         "lz4" => {
             // The LZ4 frame FLG byte marks an optional little-endian content size after BD.
@@ -72,24 +80,27 @@ pub(super) fn unpack(header: &ChunkHeader, data: &[u8], limit: usize) -> Result<
                 ));
             }
             let mut decoder = lz4::Decoder::new(data)?;
-            let output = decompress(
-                &mut decoder,
-                size,
-                "lz4 chunk is truncated or expands beyond its declared size",
-            )?;
+            decoder
+                .by_ref()
+                .take(size.saturating_add(1))
+                .read_to_end(output)?;
+            if output.len() as u64 > size {
+                return Err(ReadError::Invalid(
+                    "lz4 chunk is truncated or expands beyond its declared size",
+                ));
+            }
             decoder.finish().1?;
-            output
         }
-        "" => data.to_vec(),
+        "" => output.extend_from_slice(data),
         _ => return Err(ReadError::Invalid("unsupported MCAP chunk compression")),
-    };
+    }
     if output.len() as u64 != size {
         return Err(ReadError::Invalid(
             "MCAP chunk size does not match its records",
         ));
     }
-    if header.uncompressed_crc != 0 && crc32fast::hash(&output) != header.uncompressed_crc {
+    if header.uncompressed_crc != 0 && crc32fast::hash(output) != header.uncompressed_crc {
         return Err(ReadError::Invalid("MCAP chunk CRC mismatch"));
     }
-    Ok(output)
+    Ok(())
 }

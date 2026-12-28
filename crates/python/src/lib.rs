@@ -1,6 +1,9 @@
 //! Thin Python transport adapter; all MCAP serialization lives in the Rust core.
+mod batches;
 mod camera;
+mod integrity;
 mod joint_state;
+mod telemetry;
 mod writer;
 use hebbian_mcap::{
     WriterOptions,
@@ -12,6 +15,15 @@ use pyo3::{
     types::{PyBytes, PyModule},
 };
 use std::str::FromStr;
+
+fn timestamps<'py>(python: Python<'py>, times: &[u64]) -> PyResult<Bound<'py, PyBytes>> {
+    PyBytes::new_with(python, size_of_val(times), |output| {
+        for (bytes, time) in output.as_chunks_mut::<8>().0.iter_mut().zip(times) {
+            *bytes = time.to_ne_bytes();
+        }
+        Ok(())
+    })
+}
 
 #[allow(clippy::needless_pass_by_value)]
 fn message_error(error: MessageError) -> PyErr {
@@ -122,8 +134,11 @@ fn native_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("DEFAULT_CHUNK_SIZE_BYTES", defaults.chunk_size)?;
     module.add("DEFAULT_LIBRARY_IDENTIFIER", defaults.library)?;
     framekit_native::register(module)?;
+    batches::register(module)?;
     camera::register(module)?;
+    integrity::register(module)?;
     joint_state::register(module)?;
+    telemetry::register(module)?;
     module.add_class::<writer::NativeWriter>()?;
     module.add_function(wrap_pyfunction!(encode_compressed_video, module)?)?;
     module.add_function(wrap_pyfunction!(encode_joint_state, module)?)?;

@@ -5,6 +5,28 @@ from typing import IO, Literal, Self, final
 
 from ._writer import ChannelId, SchemaId
 
+@final
+class BatchReader:
+    def __iter__(self) -> Self: ...
+    def __next__(self) -> tuple[int, str, bytes, bytes, list[bytes]]: ...
+
+def open_batches(
+    path: str | Path,
+    *,
+    channel_ids: list[int] | None = None,
+    topics: list[str] | None = None,
+    start_ns: int | None = None,
+    end_ns: int | None = None,
+    max_messages: int = 1024,
+    max_bytes: int = 33554432,
+    validate_crcs: bool = False,
+    maximum_chunk_bytes: int = 268435456,
+) -> BatchReader | None: ...
+def decode_telemetry(
+    schema_name: str, schema_data: bytes, payloads: list[bytes]
+) -> dict[str, tuple[int, bytes]] | None: ...
+def verify_integrity(path: str | Path) -> None: ...
+
 class NativeWriter:
     def __new__(
         cls,

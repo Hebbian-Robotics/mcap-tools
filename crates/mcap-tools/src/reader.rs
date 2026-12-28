@@ -1,6 +1,8 @@
-//! Seekable, bounded reads of a channel in MCAP log-time order.
+//! Seekable MCAP reads and chunk integrity checks.
+pub mod batches;
 pub mod camera;
 mod chunk;
+pub mod integrity;
 mod joint_state;
 pub use joint_state::JointStateChannel;
 #[cfg(test)]
@@ -22,6 +24,8 @@ use std::{
 pub enum ReadError {
     #[error("reader cannot resume after failure")]
     Failed,
+    #[error("Unsupported MCAP layout: {0}")]
+    Unsupported(&'static str),
     #[error("Invalid MCAP recording: {0}")]
     Invalid(&'static str),
     #[error("{0}")]
@@ -79,7 +83,7 @@ fn summary(file: &mut BufReader<File>, length: u64, limit: usize) -> Result<Summ
             }
         }
     }
-    reader.finish().ok_or(ReadError::Invalid(
+    reader.finish().ok_or(ReadError::Unsupported(
         "channel reads require an indexed MCAP file",
     ))
 }
@@ -105,6 +109,31 @@ fn envelope(source: &mut impl Read, remaining: u64, limit: usize) -> Result<(u8,
     ))
 }
 
+fn visit_chunk_records(
+    unpacked: &[u8],
+    limit: usize,
+    mut visit: impl FnMut(usize, u8, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut records = unpacked;
+    while !records.is_empty() {
+        let record_offset = unpacked.len() - records.len();
+        let remaining = records.len() as u64;
+        let (opcode, size) = envelope(&mut records, remaining, limit)?;
+        let (body, rest) = records.split_at(size);
+        visit(record_offset, opcode, body)?;
+        records = rest;
+    }
+    Ok(())
+}
+
+// Reuse both allocations across independent chunks, including in a pure
+// integrity scan where no payload outlives its chunk.
+#[derive(Default)]
+struct ChunkBuffers {
+    record: Vec<u8>,
+    unpacked: Vec<u8>,
+}
+
 type Position = (u64, u64);
 impl Recording {
     pub fn open(path: impl AsRef<Path>, maximum_chunk_bytes: usize) -> Result<Self> {
@@ -127,21 +156,71 @@ impl Recording {
         &mut self,
         offset: u64,
         checksum: Option<&mut crc32fast::Hasher>,
-    ) -> Result<(u8, Vec<u8>)> {
+        body: &mut Vec<u8>,
+    ) -> Result<u8> {
         if offset >= self.length {
             return Err(ReadError::Invalid("record outside file"));
         }
         let (opcode, size) = envelope(&mut self.file, self.length - offset, self.limit)?;
-        let mut body = vec![0; size];
-        self.file.read_exact(&mut body)?;
+        body.resize(size, 0);
+        self.file.read_exact(body)?;
         if opcode != op::DATA_END
             && let Some(checksum) = checksum
         {
             checksum.update(&[opcode]);
             checksum.update(&(size as u64).to_le_bytes());
-            checksum.update(&body);
+            checksum.update(body);
         }
-        Ok((opcode, body))
+        Ok(opcode)
+    }
+
+    // Seek by index, but read the original chunk header. The index does not
+    // contain the CRC and cannot establish the size or codec of the payload.
+    fn read_chunk<'a>(
+        &mut self,
+        offset: u64,
+        validate_crcs: bool,
+        buffers: &'a mut ChunkBuffers,
+    ) -> Result<&'a [u8]> {
+        if offset >= self.length {
+            return Err(ReadError::Invalid("chunk outside file"));
+        }
+        self.file.seek(SeekFrom::Start(offset))?;
+        let opcode = self.record(offset, None, &mut buffers.record)?;
+        if opcode != op::CHUNK {
+            return Err(mcap::McapError::BadIndex.into());
+        }
+        let Record::Chunk { mut header, data } = mcap::parse_record(opcode, &buffers.record)?
+        else {
+            return Err(mcap::McapError::BadIndex.into());
+        };
+        match header.compression.as_str() {
+            "zstd" => {
+                // Streaming decoders concatenate frames, while single-frame
+                // readers may validate a different set of uncompressed bytes.
+                let compressed_size = zstd::zstd_safe::find_frame_compressed_size(&data)
+                    .map_err(|_| ReadError::Invalid("invalid zstd chunk"))?;
+                if compressed_size != data.len()
+                    || !data.starts_with(&zstd::zstd_safe::MAGICNUMBER.to_le_bytes())
+                {
+                    return Err(ReadError::Unsupported("expected a single zstd frame"));
+                }
+            }
+            "" | "lz4" => {}
+            _ => return Err(ReadError::Unsupported("unknown chunk compression")),
+        }
+        if !validate_crcs {
+            header.uncompressed_crc = 0;
+        }
+        chunk::unpack(&header, &data, self.limit, &mut buffers.unpacked).map_err(|error| {
+            match error {
+                // The codecs implement Read over in-memory bytes. These errors
+                // describe malformed data, never an I/O failure on the recording.
+                ReadError::Io(_) => ReadError::Invalid("chunk decompression failed"),
+                other => other,
+            }
+        })?;
+        Ok(&buffers.unpacked)
     }
 
     fn sequential(&mut self, channel: u16, window: &RangeInclusive<u64>) -> Result<Vec<Position>> {
@@ -149,8 +228,9 @@ impl Recording {
         checksum.update(mcap::MAGIC);
         let mut offset = self.file.seek(SeekFrom::Start(mcap::MAGIC.len() as u64))?;
         let mut positions = Vec::new();
+        let mut body = Vec::new();
         loop {
-            let (opcode, body) = self.record(offset, Some(&mut checksum))?;
+            let opcode = self.record(offset, Some(&mut checksum), &mut body)?;
             if matches!(opcode, op::CHUNK | op::MESSAGE | op::DATA_END) {
                 match mcap::parse_record(opcode, &body)? {
                     Record::DataEnd(end) => {
@@ -284,27 +364,29 @@ impl ChannelCursor {
 
     fn load(&mut self, offset: u64) -> Result<()> {
         self.recording.file.seek(SeekFrom::Start(offset))?;
-        let (opcode, body) = self.recording.record(offset, None)?;
+        let mut body = Vec::new();
+        let opcode = self.recording.record(offset, None, &mut body)?;
         if !matches!(opcode, op::MESSAGE | op::CHUNK) {
             return Err(ReadError::Invalid("expected a chunk or message"));
         }
         match mcap::parse_record(opcode, &body)? {
             Record::Message { header, data } => self.enqueue(offset, 0, header, &data)?,
             Record::Chunk { header, data } => {
-                let unpacked = chunk::unpack(&header, &data, self.recording.limit)?;
-                let mut records = unpacked.as_slice();
-                while !records.is_empty() {
-                    let record_offset = unpacked.len() - records.len();
-                    let remaining = records.len() as u64;
-                    let (opcode, size) = envelope(&mut records, remaining, self.recording.limit)?;
-                    let (body, rest) = records.split_at(size);
-                    records = rest;
-                    if opcode == op::MESSAGE
-                        && let Record::Message { header, data } = mcap::parse_record(opcode, body)?
-                    {
-                        self.enqueue(offset, record_offset, header, &data)?;
-                    }
-                }
+                let mut unpacked = Vec::new();
+                chunk::unpack(&header, &data, self.recording.limit, &mut unpacked)?;
+                visit_chunk_records(
+                    &unpacked,
+                    self.recording.limit,
+                    |record_offset, opcode, body| {
+                        if opcode == op::MESSAGE
+                            && let Record::Message { header, data } =
+                                mcap::parse_record(opcode, body)?
+                        {
+                            self.enqueue(offset, record_offset, header, &data)?;
+                        }
+                        Ok(())
+                    },
+                )?;
             }
             _ => return Err(ReadError::Invalid("expected a chunk or message")),
         }
