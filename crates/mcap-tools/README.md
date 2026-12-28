@@ -43,6 +43,18 @@ indexes, the reader scans the data section for record positions. The ordering
 buffer charges each message's payload, header, vector handle and ordering key
 against the chunk byte limit, including messages with empty payloads.
 
+For multiple channels, pass `reader::batches::BatchOptions` to
+`Recording::batches`. A supported index returns a reader whose
+`next_batch()?` yields per-channel log times, publish times and payloads.
+The end time is exclusive. Use `reader::integrity::verify_integrity` for
+a full check of indexed message records and stored chunk CRCs. The
+[behavior reference](../../docs/behavior.md#read-indexed-batches)
+describes the read limits.
+
+For ROS 2 IMU and odometry, call `messages::telemetry::TelemetryBatch::for_schema`
+with the recorded schema name and definition. Push the CDR payloads and use
+`into_columns()` for fixed-width numeric fields in input order.
+
 For standard ROS 2 joint data, `Recording::joint_state_channel(id, start_ns, end_ns)`
 uses an inclusive start and an optional exclusive end. It returns `Ok(None)`
 for an unsupported layout. The snapshot retains timestamps and payloads until

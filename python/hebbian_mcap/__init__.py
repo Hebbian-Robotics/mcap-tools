@@ -1,4 +1,4 @@
-"""Grouped MCAP writing with a shared Rust core."""
+"""Indexed MCAP reading and grouped writing with a shared Rust core."""
 
 from hebbian_mcap._native import (
     COMPRESSED_VIDEO_SCHEMA,
@@ -6,15 +6,19 @@ from hebbian_mcap._native import (
     JOINT_STATE_SCHEMA,
     ROS2_COMPRESSED_VIDEO_SCHEMA,
     ROS2_COMPRESSED_VIDEO_SCHEMA_NAME,
+    BatchReader,
     CompressedVideo,
     CompressedVideoCodec,
     JointStateBatch,
     JointStateChannel,
     JointStateColumn,
     decode_joint_states,
+    decode_telemetry,
     encode_compressed_video,
     encode_joint_state,
+    open_batches,
     read_joint_state_channel,
+    verify_integrity,
 )
 from hebbian_mcap._writer import (
     DEFAULT_CHUNK_SIZE_BYTES,
@@ -33,6 +37,7 @@ __all__ = [
     "NO_SCHEMA_ID",
     "ROS2_COMPRESSED_VIDEO_SCHEMA",
     "ROS2_COMPRESSED_VIDEO_SCHEMA_NAME",
+    "BatchReader",
     "ChannelId",
     "CompressedVideo",
     "CompressedVideoCodec",
@@ -43,7 +48,10 @@ __all__ = [
     "JointStateColumn",
     "SchemaId",
     "decode_joint_states",
+    "decode_telemetry",
     "encode_compressed_video",
     "encode_joint_state",
+    "open_batches",
     "read_joint_state_channel",
+    "verify_integrity",
 ]

@@ -194,6 +194,17 @@ impl<'message> CdrReader<'message> {
     }
 }
 
+/// Append whole doubles in native byte order without changing any float bits.
+pub(crate) fn append_native_doubles(values: &mut Vec<u8>, bytes: &[u8], swap_bytes: bool) {
+    let start = values.len();
+    values.extend_from_slice(bytes);
+    if swap_bytes {
+        for value in values[start..].as_chunks_mut::<{ size_of::<f64>() }>().0 {
+            value.reverse();
+        }
+    }
+}
+
 /// The text of a stored CDR string. Serializers differ on whether an empty
 /// string stores its terminator.
 pub(crate) fn string_text(stored: &[u8]) -> Result<String, MessageError> {

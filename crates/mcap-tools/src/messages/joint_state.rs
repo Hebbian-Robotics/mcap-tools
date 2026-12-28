@@ -3,7 +3,7 @@
 
 use super::{
     MessageError,
-    cdr::{CdrReader, CdrWriter},
+    cdr::{CdrReader, CdrWriter, append_native_doubles},
     ros2msg::MessageDefinitions,
 };
 
@@ -91,16 +91,7 @@ impl JointStateColumn {
     }
 
     fn append_row(&mut self, bytes: &[u8], end: i32, swap_bytes: bool) {
-        let start = self.values.len();
-        self.values.extend_from_slice(bytes);
-        if swap_bytes {
-            for value in self.values[start..]
-                .as_chunks_mut::<{ size_of::<f64>() }>()
-                .0
-            {
-                value.reverse();
-            }
-        }
+        append_native_doubles(&mut self.values, bytes, swap_bytes);
         self.offsets.extend_from_slice(&end.to_ne_bytes());
     }
 }

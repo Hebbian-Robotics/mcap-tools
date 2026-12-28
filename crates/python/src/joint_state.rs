@@ -1,4 +1,5 @@
 //! Transport native numeric buffers without a runtime dependency on `NumPy` or Arrow.
+use crate::timestamps;
 use hebbian_mcap::{
     messages::joint_state::{JointStateBatch, JointStateColumn},
     reader::{JointStateChannel, ReadError, Recording},
@@ -67,15 +68,6 @@ fn decode(
 #[pyfunction]
 fn decode_joint_states(python: Python<'_>, payloads: Vec<PyBackedBytes>) -> PyResult<Batch> {
     decode(python, payloads.into_iter())
-}
-
-fn timestamps<'py>(python: Python<'py>, times: &[u64]) -> PyResult<Bound<'py, PyBytes>> {
-    PyBytes::new_with(python, size_of_val(times), |output| {
-        for (bytes, time) in output.as_chunks_mut::<8>().0.iter_mut().zip(times) {
-            *bytes = time.to_ne_bytes();
-        }
-        Ok(())
-    })
 }
 
 #[pyclass(name = "JointStateChannel", frozen, module = "hebbian_mcap")]

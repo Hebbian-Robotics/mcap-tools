@@ -3,7 +3,7 @@
 [![CI](https://github.com/Hebbian-Robotics/mcap-tools/actions/workflows/ci.yml/badge.svg)](https://github.com/Hebbian-Robotics/mcap-tools/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/hebbian-mcap)](https://pypi.org/project/hebbian-mcap/)
 
-Write standard MCAP recordings with separate chunk groups for video and telemetry,
+Read indexed MCAP batches, write separate chunk groups for video and telemetry,
 encode and decode ROS 2/Foxglove messages, and export camera topics from MCAP to MP4.
 The Rust core handles grouped writing, time-windowed reading and frame timing.
 Python calls it through PyO3 and uses PyAV to produce MP4 files. Maintained by Hebbian Robotics; this is an independent Foxglove-compatible
@@ -12,7 +12,7 @@ project, not an official Foxglove product.
 ## Install
 
 ```sh
-uv add 'hebbian-mcap==0.2.1'
+uv add 'hebbian-mcap==0.2.2'
 ```
 
 Prebuilt CPython 3.12+ wheels support Linux (glibc 2.17+, x86_64/aarch64),
@@ -37,13 +37,34 @@ metadata and attachments are preserved. Python path outputs are published
 atomically; caller-owned streams stay open.
 
 See the [writer behavior reference](https://github.com/Hebbian-Robotics/mcap-tools/blob/main/docs/behavior.md#grouped-writer) for timestamps,
-flush rules and lifecycle. Use the official
-[Python MCAP reader](https://mcap.dev/docs/python/mcap-apidoc/mcap.reader)
-for general-purpose message iteration.
+flush rules and lifecycle.
 
-## Read numeric joint data
+## Read and verify indexed recordings
 
-Version `0.2.1` includes a batch reader for ROS 2 `JointState` channels.
+```python
+from hebbian_mcap import open_batches, verify_integrity
+
+verify_integrity("recording.mcap")
+batches = open_batches("recording.mcap", topics=["/state"])
+if batches is not None:
+    for channel_id, topic, log_times, publish_times, payloads in batches:
+        print(topic, channel_id, memoryview(log_times).cast("Q").tolist(), len(payloads))
+```
+
+The [batch reader](docs/behavior.md#read-indexed-batches) filters by topic,
+channel ID and time. It returns `None` when a recording needs a sequential
+reader or exceeds the configured read limit. For those recordings, use the
+[Python MCAP reader](https://mcap.dev/docs/python/mcap-apidoc/mcap.reader).
+The [integrity scan](docs/behavior.md#verify-indexed-chunks) checks indexed
+messages and stored chunk CRCs without building Python message objects.
+
+## Read numeric ROS 2 data
+
+Use [decode_telemetry](docs/behavior.md#decode-imu-and-odometry-payloads)
+for standard `Imu` and `Odometry` CDR payloads. Each numeric field has a
+name, a fixed width and a buffer of doubles.
+
+For `JointState`, use `read_joint_state_channel`.
 Pass an MCAP channel ID and an optional log-time window. Read the
 [position, velocity and effort buffers](docs/behavior.md#read-numeric-jointstate-data)
 using Python's `memoryview`, NumPy or Arrow. The base package requires
@@ -71,7 +92,7 @@ through the channel's schema, so fields a recorder added are preserved. See
 Install the video extra, then select a camera topic:
 
 ```sh
-uv add 'hebbian-mcap[video]==0.2.1'
+uv add 'hebbian-mcap[video]==0.2.2'
 mcap-export recording.mcap front.mp4 --topic /cameras/front/video
 ```
 

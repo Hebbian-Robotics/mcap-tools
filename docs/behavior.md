@@ -43,6 +43,64 @@ it from the channel's `message_encoding` and its schema's encoding, name and dat
   fields outside the standard schema, and keeps a CDR message's byte order.
 - A protobuf message without a timestamp decodes to no timestamp.
 
+## Read indexed batches
+
+`open_batches(path, *, topics=None, channel_ids=None, start_ns=None, end_ns=None)`
+returns an iterator over `(channel_id, topic, log_times, publish_times, payloads)`.
+Both timestamps are native-endian unsigned 64-bit nanosecond buffers, and
+`payloads` contains the original encoded messages as a list of bytes.
+Log times ascend within each channel. Ties follow file order. Channels with
+the same topic stay separate.
+
+Topic and channel selections intersect. Omit a filter to include everything,
+or pass an empty list to select nothing. Time bounds select log times in
+`[start_ns, end_ns)`. Set `validate_crcs=True` to verify the chunk CRCs of
+selected chunks. This check defaults to off.
+
+The reader flushes each channel after adding the message that reaches either
+`max_messages` (default 1,024) or `max_bytes` (default 32 MiB of payloads).
+An individual message can exceed the byte target. The final partial batches
+follow the order of their first pending messages. Each channel can have
+one pending batch, so total memory also depends on the number of channels.
+
+`maximum_chunk_bytes` (default 256 MiB) limits record bodies, decompressed
+chunks and the combined uncompressed size of chunks that overlap in time.
+The reader returns `None` before iteration when the summary, statistics or
+chunk index cannot support the request within these limits. An error after
+iteration starts terminates the stream. Discard the iterator on failure.
+
+## Verify indexed chunks
+
+`verify_integrity(path)` decompresses the chunks referenced by the summary,
+checks each nonzero chunk CRC and reads message records against the recorded
+channels. It does not decode message payloads or verify attachments, unindexed
+data or the data section CRC. It returns `None` on success. Invalid records
+raise `ValueError`, and filesystem failures raise `OSError`. A missing chunk
+index, unsupported compression or a record or chunk above 256 MiB requires
+another reader and raises `NotImplementedError`.
+
+## Decode Imu and Odometry payloads
+
+For a ROS 2 CDR channel with a `ros2msg` schema, call
+`decode_telemetry(schema.name, schema.data, payloads)`. The decoder compares
+the recorded definition, including nested types, with standard
+`sensor_msgs/msg/Imu` or `nav_msgs/msg/Odometry`. Other layouts return
+`None`. Invalid CDR raises `ValueError` with the message index.
+
+The result maps field paths to `(width, values)`. The native-endian
+`float64` values follow payload order. Scalars such as
+`linear_acceleration.x` have width 1. Each `pose.covariance` row contains
+36 consecutive doubles. Header and frame identifiers are excluded.
+
+```python
+from hebbian_mcap import decode_telemetry
+
+columns = decode_telemetry(schema.name, schema.data, payloads)
+if columns is not None and "linear_acceleration.x" in columns:
+    width, values = columns["linear_acceleration.x"]
+    acceleration_x = memoryview(values).cast("d")
+```
+
 ## Read numeric JointState data
 
 Use `hebbian_mcap.read_joint_state_channel(path, channel_id)` to read one

@@ -4,6 +4,7 @@ mod cdr;
 mod compressed_video;
 pub mod joint_state;
 mod ros2msg;
+pub mod telemetry;
 
 pub use compressed_video::{
     CompressedVideo, CompressedVideoCodec, ROS2_VIDEO_SCHEMA, ROS2_VIDEO_SCHEMA_NAME, VIDEO_SCHEMA,
