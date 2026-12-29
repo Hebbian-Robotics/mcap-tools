@@ -133,6 +133,17 @@ impl TelemetryBatch {
         })
     }
 
+    /// Reserve space in the selected columns for a known number of additional rows.
+    pub fn reserve_rows(&mut self, additional: usize) -> Result<(), MessageError> {
+        for (range, column) in &mut self.columns {
+            column
+                .values
+                .try_reserve(additional.saturating_mul(range.len()))
+                .map_err(|_| MessageError::OutOfRange("cannot allocate telemetry column"))?;
+        }
+        Ok(())
+    }
+
     /// Validate one complete CDR message before appending it to all columns.
     pub fn push(&mut self, payload: &[u8]) -> Result<(), MessageError> {
         self.push_with_child_frame_id(payload).map(drop)
@@ -160,12 +171,7 @@ impl TelemetryBatch {
         let row = reader.take_aligned(size_of::<f64>(), self.row_bytes)?;
         reader.finish()?;
 
-        for (range, column) in &mut self.columns {
-            column
-                .values
-                .try_reserve(range.len())
-                .map_err(|_| MessageError::OutOfRange("cannot allocate telemetry column"))?;
-        }
+        self.reserve_rows(1)?;
         for (range, column) in &mut self.columns {
             append_native_doubles(&mut column.values, &row[range.clone()], swap_bytes);
         }

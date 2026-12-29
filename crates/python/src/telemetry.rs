@@ -34,6 +34,9 @@ fn decode_telemetry<'py>(
         return Ok(None);
     };
     let child_frames = python.detach(|| {
+        batch
+            .reserve_rows(payloads.len())
+            .map_err(|reason| PyValueError::new_err(reason.to_string()))?;
         let mut frames = (include_child_frame_id && batch.has_child_frame_id())
             .then(|| (0_i32.to_ne_bytes().to_vec(), Vec::new()));
         for (index, payload) in payloads.into_iter().enumerate() {
