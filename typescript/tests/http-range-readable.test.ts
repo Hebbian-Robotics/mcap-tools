@@ -1,6 +1,8 @@
 import { once } from "node:events";
 import { createServer } from "node:http";
+import { setTimeout } from "node:timers/promises";
 import {
+  type ChunkIndex,
   type IReadable,
   McapIndexedReader,
   McapWriter,
@@ -10,6 +12,7 @@ import { expect, test } from "vitest";
 import {
   httpRangeReadable,
   RemoteFileError,
+  sparseChunkReads,
 } from "../src/http-range-readable.js";
 
 type RangeResponse =
@@ -24,16 +27,19 @@ type RangeResponse =
 
 async function withRecording(
   content: Uint8Array,
-  serve: (requestNumber: number) => RangeResponse,
+  serve: (
+    requestNumber: number,
+    range: string,
+  ) => RangeResponse | Promise<RangeResponse>,
   run: (readable: IReadable) => Promise<void>,
 ) {
   let requests = 0;
-  const server = createServer((request, response) => {
+  const server = createServer(async (request, response) => {
     if (request.method === "HEAD") {
       response.writeHead(200, { "content-length": content.length }).end();
       return;
     }
-    const responseKind = serve(++requests);
+    const responseKind = await serve(++requests, request.headers.range ?? "");
     if (typeof responseKind === "number") {
       response.writeHead(responseKind).end();
       return;
@@ -177,6 +183,129 @@ test("denied reads fail immediately and leave the reader usable after access is 
       expect(new TextDecoder().decode(await readable.read(3n, 6n))).toBe(
         "ording",
       );
+    },
+  );
+});
+
+function chunkRange({
+  chunkStartOffset: start,
+  chunkLength,
+  messageIndexLength,
+}: ChunkIndex) {
+  return `bytes=${start}-${start + chunkLength + messageIndexLength - 1n}`;
+}
+
+async function interleavedRecording() {
+  const recording = new TempBuffer();
+  const writer = new McapWriter({ writable: recording, chunkSize: 1 });
+  await writer.start();
+  const register = (topic: string) =>
+    writer.registerChannel({
+      topic,
+      schemaId: 0,
+      messageEncoding: "binary",
+      metadata: new Map(),
+    });
+  const samples = await register("/samples");
+  const video = await register("/video");
+  const append = (channelId: number, sequence: number, data: Uint8Array) =>
+    writer.addMessage({
+      channelId,
+      sequence,
+      logTime: BigInt(sequence),
+      publishTime: BigInt(sequence),
+      data,
+    });
+  // Only the two outer samples share pages with the header and summary.
+  await append(samples, 0, Uint8Array.of(0));
+  const padding = new Uint8Array(4 * 1024 * 1024);
+  await append(video, 0, padding);
+  for (let sequence = 1; sequence <= 20; sequence++) {
+    await append(samples, sequence, Uint8Array.of(sequence));
+    await append(video, sequence, Uint8Array.of(100 + sequence));
+  }
+  await append(video, 21, padding);
+  await append(samples, 21, Uint8Array.of(21));
+  await writer.end();
+  return { content: recording.get(), samples };
+}
+
+test("a sparse scan overlaps bounded requests for only the selected chunks and their indexes", async () => {
+  const { content, samples } = await interleavedRecording();
+  const fetched: string[] = [];
+  let active = 0;
+  let peak = 0;
+  await withRecording(
+    content,
+    async (_, range): Promise<RangeResponse> => {
+      fetched.push(range);
+      peak = Math.max(peak, ++active);
+      await setTimeout(10);
+      active--;
+      return "partial";
+    },
+    async (readable) => {
+      const reader = await McapIndexedReader.Initialize({ readable });
+      fetched.length = 0;
+      const topics = ["/samples"];
+      const values = [];
+      for await (const message of reader.readMessages({
+        topics,
+        readOptions: sparseChunkReads(reader, topics),
+      }))
+        values.push(message.data[0]);
+      expect(values).toEqual(Array.from({ length: 22 }, (_, i) => i));
+      expect(peak).toBeGreaterThan(1);
+      expect(peak).toBeLessThanOrEqual(8);
+      const expected = reader.chunkIndexes
+        .filter((chunk) => chunk.messageIndexOffsets.has(samples))
+        .slice(1, -1)
+        .map(chunkRange);
+      expect(fetched.sort()).toEqual(expected.sort());
+
+      const video = reader.readMessages({
+        topics: ["/video"],
+        startingAt: 10n,
+        endingBefore: 11n,
+      });
+      const frames = [];
+      for await (const message of video) frames.push(message.data[0]);
+      expect(frames).toEqual([110]);
+    },
+  );
+});
+
+test("a failed speculative read surfaces on demand and can be retried", async () => {
+  const { content, samples } = await interleavedRecording();
+  let denied: string | undefined;
+  await withRecording(
+    content,
+    (_, range) => (range === denied ? 403 : "partial"),
+    async (readable) => {
+      const reader = await McapIndexedReader.Initialize({ readable });
+      const second = reader.chunkIndexes.find(
+        (chunk) =>
+          chunk.messageIndexOffsets.has(samples) &&
+          chunk.messageStartTime === 2n,
+      );
+      if (!second) throw new Error("Missing second sample");
+      denied = chunkRange(second);
+      const topics = ["/samples"];
+      const readOptions = sparseChunkReads(reader, topics);
+      const stream = reader.readMessages({
+        topics,
+        readOptions,
+        startingAt: 1n,
+      });
+      expect((await stream.next()).value).toMatchObject({ sequence: 1 });
+      await expect(stream.next()).rejects.toThrow(RemoteFileError);
+      denied = undefined;
+      const retry = reader.readMessages({
+        topics,
+        readOptions,
+        startingAt: 2n,
+      });
+      expect((await retry.next()).value).toMatchObject({ sequence: 2 });
     },
   );
 });

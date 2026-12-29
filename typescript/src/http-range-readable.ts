@@ -1,4 +1,4 @@
-import type { IReadable } from "@mcap/core";
+import type { IReadable, McapIndexedReader } from "@mcap/core";
 import ky, { HTTPError } from "ky";
 import { LRUCache } from "lru-cache";
 
@@ -6,6 +6,7 @@ import { LRUCache } from "lru-cache";
 // their message indexes. Keep nearby reads local across telemetry and video.
 const PAGE_BYTES = 4n * 1024n * 1024n;
 const MAX_PAGES = 32;
+const SPARSE_WINDOW = 8;
 const http = ky.create({
   cache: "no-store",
   retry: {
@@ -80,6 +81,55 @@ async function readRange(
   return bytes;
 }
 
+type ChunkRange = { start: bigint; end: bigint; next?: ChunkRange };
+
+class SparseRanges extends Map<bigint, ChunkRange> {}
+
+/**
+ * Pass as readOptions to reader.readMessages({ topics, readOptions }) for a
+ * forward scan of sparse topics. The MCAP reader still selects and decodes
+ * messages. This hint only schedules the underlying HTTP reads.
+ */
+export function sparseChunkReads(
+  reader: Pick<
+    McapIndexedReader,
+    "channelsById" | "chunkIndexes" | "dataEndOffset"
+  >,
+  topics: readonly string[],
+): SparseRanges {
+  const channels = new Set<number>();
+  for (const channel of reader.channelsById.values())
+    if (topics.includes(channel.topic)) channels.add(channel.id);
+
+  const plan = new SparseRanges();
+  let current: ChunkRange | undefined;
+  for (const chunk of reader.chunkIndexes) {
+    const { chunkStartOffset: start, chunkLength, messageIndexOffsets } = chunk;
+    const end = start + chunkLength + chunk.messageIndexLength;
+    if (end - start > PAGE_BYTES || end > reader.dataEndOffset) continue;
+    let selected = false;
+    let firstIndex = end;
+    for (const [channel, offset] of messageIndexOffsets) {
+      selected ||= channels.has(channel);
+      if (offset < firstIndex) firstIndex = offset;
+    }
+    if (!selected || firstIndex !== start + chunkLength) continue;
+    // Adjacent selected chunks can share a request without reading any gaps.
+    if (current?.end === start && end - current.start <= PAGE_BYTES) {
+      current.end = end;
+    } else {
+      const next = { start, end };
+      if (current) current.next = next;
+      current = next;
+    }
+    plan.set(start, current);
+    // The core reader may begin at any selected channel's message index.
+    for (const offset of messageIndexOffsets.values())
+      plan.set(offset, current);
+  }
+  return plan;
+}
+
 /** Read an immutable remote file. Each reader owns its bounded cache and in-flight requests. */
 export function httpRangeReadable(url: string): IReadable {
   let pendingSize: Promise<bigint> | undefined;
@@ -100,9 +150,58 @@ export function httpRangeReadable(url: string): IReadable {
       return remoteRead(() => readRange(url, start, end, length));
     },
   });
+  const chunks = new LRUCache<string, Promise<Uint8Array>>({
+    max: SPARSE_WINDOW,
+  });
+  const active = new Set<Promise<Uint8Array>>();
+
+  function cachedPages(start: bigint, end: bigint) {
+    return (
+      pages.has(start - (start % PAGE_BYTES)) &&
+      pages.has(end - 1n - ((end - 1n) % PAGE_BYTES))
+    );
+  }
+
+  function fetchChunk(range: ChunkRange, fileLength: bigint) {
+    const { start, end } = range;
+    const key = `${start}-${end}`;
+    const cached = chunks.get(key);
+    if (cached) return cached;
+    const request = remoteRead(() => readRange(url, start, end, fileLength));
+    chunks.set(key, request);
+    active.add(request);
+    // Speculative failures surface only when the reader asks for these bytes.
+    const finished = () => active.delete(request);
+    void request.then(finished, finished);
+    return request;
+  }
+
+  async function readSparse(range: ChunkRange, fileLength: bigint) {
+    const key = `${range.start}-${range.end}`;
+    // An overlapping scan may have filled every slot with other ranges.
+    while (!chunks.has(key) && active.size >= SPARSE_WINDOW)
+      await Promise.race(active).catch(() => {});
+    const requested = fetchChunk(range, fileLength);
+    let ahead = range.next;
+    for (let count = 1; count < SPARSE_WINDOW && ahead; count++) {
+      if (active.size >= SPARSE_WINDOW) break;
+      if (ahead.end <= fileLength && !cachedPages(ahead.start, ahead.end))
+        void fetchChunk(ahead, fileLength);
+      ahead = ahead.next;
+    }
+    try {
+      return await requested;
+    } catch (error) {
+      chunks.delete(key);
+      throw error;
+    }
+  }
+
   return {
     size,
-    async read(offset, length) {
+    async read(offset, length, options) {
+      const signal = options instanceof AbortSignal ? options : undefined;
+      signal?.throwIfAborted();
       if (offset < 0n || length < 0n)
         throw new RangeError(
           "A byte range cannot have a negative offset or length",
@@ -115,13 +214,33 @@ export function httpRangeReadable(url: string): IReadable {
       if (length > PAGE_BYTES)
         return remoteRead(() => readRange(url, offset, end, fileLength));
 
+      const range =
+        options instanceof SparseRanges ? options.get(offset) : undefined;
+      if (
+        range &&
+        range.start <= offset &&
+        end <= range.end &&
+        range.end <= fileLength &&
+        !cachedPages(offset, end)
+      ) {
+        const data = await readSparse(range, fileLength);
+        return data.slice(
+          Number(offset - range.start),
+          Number(end - range.start),
+        );
+      }
+
       const bytes = new Uint8Array(Number(length));
       for (
         let start = offset - (offset % PAGE_BYTES);
         start < end;
         start += PAGE_BYTES
       ) {
+        // Let shared requests finish, but stop a superseded seek from
+        // scheduling additional page loads.
+        signal?.throwIfAborted();
         const page = await pages.forceFetch(start);
+        signal?.throwIfAborted();
         bytes.set(
           page.subarray(
             Math.max(0, Number(offset - start)),

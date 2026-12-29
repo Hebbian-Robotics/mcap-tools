@@ -32,6 +32,15 @@ reads. It fetches nearby data in 4 MiB ranges, shares in-flight requests and
 keeps the 32 most recently used ranges in memory. Larger individual reads
 bypass this cache. Returned bytes are safe to modify.
 
+For a forward scan of small telemetry chunks interleaved with video, pass
+`readOptions: sparseChunkReads(reader, topics)` to `reader.readMessages`
+with the same `topics` list. Import `sparseChunkReads` from
+`@hebbian/mcap-tools/http-range-readable`. The reader uses the chunk and
+message indexes to combine adjacent ranges and overlap up to eight requests.
+It caches up to eight such ranges of at most 4 MiB each in addition to the page
+cache. This trades more requests for less data transferred. Use ordinary reads
+for sequential video or short time ranges.
+
 The reader retries transient HTTP failures up to twice. If a request still
 fails or the server returns an invalid range, it throws `RemoteFileError`.
 Allow the user to retry. A failed download is insufficient evidence that the
@@ -45,9 +54,29 @@ SPS/PPS; each packet carries its capture time as Unix nanoseconds. Split clips
 when picture size changes, and pass packets with strictly increasing capture
 times. Remuxing uses [Mediabunny](https://mediabunny.dev/).
 
+For long clips, use `readVideoWindow` from
+`@hebbian/mcap-tools/video-window`. Supply a message iterator that accepts
+topics, an inclusive start and an exclusive end in nanoseconds, and returns
+the topic, log time and protobuf bytes of each message. Give each segment
+a unique ID, a topic, its first and last frame times (both inclusive) and
+its dimensions. Request all cameras for the same interval together so the
+reader can share chunk decompression. If the initial two seconds of lookback
+contain no usable keyframe, the search extends back toward the segment start.
+Each segment has a 64 MiB limit on messages before the requested start. A
+segment that exceeds this limit returns an error.
+
+Each successful result includes an MP4 and its first frame time. Set
+`SyncedClip.prerollSeconds` to the difference between the visible start and
+the first frame time in seconds. A bad segment returns an error for its ID.
+A source read failure rejects the whole window. Abort obsolete reads on seek.
+The supplied signal is checked between messages and segments. Pass the
+iterator's fourth argument, the signal, as `readOptions` to stop scheduling
+HTTP pages after cancellation. Existing shared page downloads may finish.
+
 `RecordingClock` coordinates `SyncedClip` objects against one Unix-seconds
 clock. It pauses time while active clips load, lets failed clips stop blocking
-playback and seeks through clips at high playback rates. Call `destroy()` when
+playback and seeks through clips at high playback rates. Use `setClips()` to
+replace the buffered clips while keeping time and playback speed. Call `destroy()` when
 unmounting to cancel its animation loop. It uses browser video elements and
 animation frames; applications own clip loading and rendering.
 

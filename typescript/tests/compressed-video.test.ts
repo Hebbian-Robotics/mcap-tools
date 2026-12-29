@@ -13,10 +13,11 @@ import {
   remuxToMp4,
   type VideoPacket,
 } from "../src/compressed-video.js";
+import { readVideoWindow, type VideoMessages } from "../src/video-window.js";
 
 // A production MCAP writer captured these H.264 access units at irregular times.
 // Ignore application metadata: the decoder only needs the standard video schema.
-function videoPackets(): VideoPacket[] {
+function capturedVideoMessages(): VideoPacket[] {
   const reader = new McapStreamReader({
     decompressHandlers: { zstd: (compressed) => decompress(compressed) },
   });
@@ -36,10 +37,17 @@ function videoPackets(): VideoPacket[] {
     if (record.type === "Message" && videoChannels.has(record.channelId))
       packets.push({
         logTimeNanoseconds: record.logTime,
-        data: compressedVideoData(record.data),
+        data: record.data,
       });
   }
   return packets.slice(0, 3);
+}
+
+function videoPackets() {
+  return capturedVideoMessages().map((packet) => ({
+    ...packet,
+    data: compressedVideoData(packet.data),
+  }));
 }
 
 async function inspectMp4(mp4: Uint8Array) {
@@ -213,4 +221,56 @@ test("remux rejects packets whose capture times repeat", async () => {
   await expect(remuxToMp4(packets, 16, 8)).rejects.toThrow(
     "strictly increasing",
   );
+});
+
+test("seeking restores the preceding independent frame for each camera without including the next window", async () => {
+  const [first, delta] = capturedVideoMessages();
+  if (!first || !delta) throw Error("Missing fixture frames");
+  const second = 1_000_000_000n;
+  const messages: VideoMessages = async function* (
+    topics,
+    startingAt,
+    endingBefore,
+  ) {
+    for (const [topic, time, packet] of [
+      ["left", 0n, first],
+      ["left", 2n, delta],
+      ["right", 3n, first],
+      ["left", 4n, delta],
+      ["right", 5n, delta],
+      ["left", 6n, first],
+      ["damaged", 4n, delta],
+    ] as const) {
+      const logTime = time * second;
+      if (
+        !topics.includes(topic) ||
+        logTime < startingAt ||
+        logTime >= endingBefore
+      )
+        continue;
+      yield { topic, logTime, data: packet.data };
+    }
+  };
+  const result = await readVideoWindow(
+    messages,
+    ["left", "right", "damaged"].map((topic) => ({
+      id: topic,
+      topic,
+      startNanoseconds: 0n,
+      endNanoseconds: 10n * second,
+      width: 16,
+      height: 8,
+    })),
+    4n * second,
+    6n * second,
+  );
+  const left = result.get("left"),
+    right = result.get("right");
+  if (!left || left instanceof Error || !right || right instanceof Error)
+    throw Error("Missing camera window");
+  expect(left.startNanoseconds).toBe(0n);
+  expect(right.startNanoseconds).toBe(3n * second);
+  expect((await inspectMp4(left.bytes)).timestamps).toEqual([0, 2, 4]);
+  expect((await inspectMp4(right.bytes)).timestamps).toEqual([0, 2]);
+  expect(result.get("damaged")).toBeInstanceOf(Error);
 });

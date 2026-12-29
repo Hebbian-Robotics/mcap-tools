@@ -45,7 +45,6 @@ function cameraClip(readyState: number): SyncedClip & { failed: boolean } {
     durationSeconds: 10,
     failed: false,
     setIdle: () => {},
-    cacheLocally: async () => {},
   };
 }
 
@@ -244,4 +243,22 @@ test("playback stops at the end and restarts from the beginning", () => {
   clock.play();
   expect(clock.currentTime).toBe(5);
   expect(clock.playing).toBe(true);
+});
+
+test("replacing a buffered window keeps the recording clock and seeks past the keyframe prefix", () => {
+  const frames = animationFrames();
+  const initial = cameraClip(4);
+  const clock = new RecordingClock(0, 20, [initial]);
+  clock.seek(5);
+  clock.playbackRate = 2;
+  clock.play();
+  frames.tick(0);
+  const upcoming = { ...cameraClip(4), startTime: 5, prerollSeconds: 0.15 };
+  clock.setClips([upcoming]);
+  frames.tick(50);
+  expect(initial.video.paused).toBe(true);
+  expect(clock.currentTime).toBeCloseTo(5.1);
+  expect(upcoming.video.currentTime).toBeCloseTo(0.25);
+  expect(upcoming.video.playbackRate).toBe(2);
+  clock.destroy();
 });

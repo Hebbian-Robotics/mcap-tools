@@ -114,7 +114,8 @@ function packetType(data: Uint8Array): EncodedPacket["type"] {
   return "delta";
 }
 
-function firstPacketCodec(units: readonly Uint8Array[]): string {
+function keyframeCodec(data: Uint8Array): string | undefined {
+  const units = Array.from(annexBNalUnits(data));
   const sps = units.find((unit) => nalUnitType(unit) === SPS_NAL_UNIT_TYPE);
   if (
     !sps ||
@@ -124,9 +125,7 @@ function firstPacketCodec(units: readonly Uint8Array[]): string {
     ) ||
     !units.some((unit) => nalUnitType(unit) === IDR_NAL_UNIT_TYPE)
   ) {
-    throw new Error(
-      "The first video packet must be a key frame with SPS and PPS",
-    );
+    return undefined;
   }
   // avc1.PPCCLL encodes the profile, compatibility flags and level from the SPS.
   const codecBytes = Array.from(sps.subarray(1, 4), (byte) =>
@@ -135,15 +134,22 @@ function firstPacketCodec(units: readonly Uint8Array[]): string {
   return `avc1.${codecBytes}`;
 }
 
+/** A standalone MP4 needs an IDR picture and its decoder parameter sets. */
+export function isRandomAccessPacket(data: Uint8Array): boolean {
+  return keyframeCodec(data) !== undefined;
+}
+
 /**
  * Package packets in capture order into one MP4. The first packet must be a
- * key frame carrying SPS and PPS, as the recorder writes them.
+ * key frame carrying SPS and PPS, as the recorder writes them. For a partial
+ * clip, endingBefore sets the display end of its final sample in nanoseconds.
  */
 export async function remuxToMp4(
   packets: readonly VideoPacket[],
   width: number,
   height: number,
-): Promise<Uint8Array> {
+  endingBefore?: bigint,
+): Promise<Uint8Array<ArrayBuffer>> {
   const firstPacket = packets[0];
   if (!firstPacket) throw new Error("No video packets to play");
   if (
@@ -153,9 +159,13 @@ export async function remuxToMp4(
     height <= 0
   )
     throw new RangeError("Video dimensions must be positive integers");
-  const firstPacketUnits = Array.from(annexBNalUnits(firstPacket.data));
+  const codec = keyframeCodec(firstPacket.data);
+  if (!codec)
+    throw new Error(
+      "The first video packet must be a key frame with SPS and PPS",
+    );
   const decoderConfig = {
-    codec: firstPacketCodec(firstPacketUnits),
+    codec,
     codedWidth: width,
     codedHeight: height,
   };
@@ -175,7 +185,9 @@ export async function remuxToMp4(
       const previous = packets[index - 1];
       const interval = next
         ? next.logTimeNanoseconds - packet.logTimeNanoseconds
-        : previous && packet.logTimeNanoseconds - previous.logTimeNanoseconds;
+        : endingBefore !== undefined
+          ? endingBefore - packet.logTimeNanoseconds
+          : previous && packet.logTimeNanoseconds - previous.logTimeNanoseconds;
       if (interval !== undefined && interval <= 0n)
         throw new Error(
           "Video packet capture times must be strictly increasing",
