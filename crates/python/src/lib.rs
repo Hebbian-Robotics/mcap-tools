@@ -4,7 +4,9 @@ mod camera;
 mod integrity;
 mod joint_state;
 mod telemetry;
+mod timestamps;
 mod writer;
+use hebbian_mcap::reader::ReadError;
 use hebbian_mcap::{
     WriterOptions,
     messages::{self, MessageEncoding, MessageError},
@@ -14,7 +16,17 @@ use pyo3::{
     prelude::*,
     types::{PyBytes, PyModule},
 };
-use std::str::FromStr;
+use std::{io::ErrorKind, str::FromStr};
+
+// Unsupported layouts and damaged indexes need a streaming reader. Real I/O
+// errors must still reach the caller.
+fn optional_index<T>(result: Result<T, ReadError>) -> PyResult<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(ReadError::Io(cause)) if cause.kind() != ErrorKind::UnexpectedEof => Err(cause.into()),
+        Err(_) => Ok(None),
+    }
+}
 
 fn timestamps<'py>(python: Python<'py>, times: &[u64]) -> PyResult<Bound<'py, PyBytes>> {
     PyBytes::new_with(python, size_of_val(times), |output| {
@@ -57,6 +69,15 @@ fn encode_compressed_video<'python>(
     Ok(PyBytes::new(python, &encoded))
 }
 
+/// H.264 facts from one encoded video message.
+#[pyclass(frozen, get_all, module = "hebbian_mcap")]
+struct H264Picture {
+    is_keyframe: bool,
+    has_parameter_sets: bool,
+    reorder_depth: usize,
+    repaired_message: Option<Py<PyBytes>>,
+}
+
 /// Reads and rewrites the `CompressedVideo` messages of one MCAP channel.
 #[pyclass(frozen, module = "hebbian_mcap")]
 struct CompressedVideoCodec(messages::CompressedVideoCodec);
@@ -81,15 +102,31 @@ impl CompressedVideoCodec {
     }
 
     fn decode(&self, python: Python<'_>, message: &[u8]) -> PyResult<CompressedVideo> {
-        let video = self.0.decode(message).map_err(message_error)?;
+        let video = self.0.decode_view(message).map_err(message_error)?;
         let timestamp_nanoseconds = video.timestamp.map(|timestamp| {
             i128::from(timestamp.seconds) * 1_000_000_000 + i128::from(timestamp.nanos)
         });
         Ok(CompressedVideo {
             timestamp_nanoseconds,
             frame_id: video.frame_id,
-            data: PyBytes::new(python, &video.data).unbind(),
+            data: PyBytes::new(python, video.data).unbind(),
             format: video.format,
+        })
+    }
+
+    /// Validate one picture and return replacement bytes only for a missing delimiter.
+    fn inspect_h264(&self, python: Python<'_>, message: &[u8]) -> PyResult<H264Picture> {
+        let picture = self
+            .0
+            .inspect_h264(message)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(H264Picture {
+            is_keyframe: picture.is_keyframe,
+            has_parameter_sets: picture.has_parameter_sets,
+            reorder_depth: picture.reorder_depth,
+            repaired_message: picture
+                .repaired_message
+                .map(|data| PyBytes::new(python, &data).unbind()),
         })
     }
 
@@ -139,11 +176,13 @@ fn native_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
     integrity::register(module)?;
     joint_state::register(module)?;
     telemetry::register(module)?;
+    timestamps::register(module)?;
     module.add_class::<writer::NativeWriter>()?;
     module.add_function(wrap_pyfunction!(encode_compressed_video, module)?)?;
     module.add_function(wrap_pyfunction!(encode_joint_state, module)?)?;
     module.add_class::<CompressedVideo>()?;
     module.add_class::<CompressedVideoCodec>()?;
+    module.add_class::<H264Picture>()?;
     module.add("COMPRESSED_VIDEO_SCHEMA_NAME", messages::VIDEO_SCHEMA_NAME)?;
     module.add(
         "ROS2_COMPRESSED_VIDEO_SCHEMA_NAME",

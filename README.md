@@ -12,7 +12,7 @@ project, not an official Foxglove product.
 ## Install
 
 ```sh
-uv add 'hebbian-mcap==0.2.2'
+uv add 'hebbian-mcap==0.2.3'
 ```
 
 Prebuilt CPython 3.12+ wheels support Linux (glibc 2.17+, x86_64/aarch64),
@@ -52,17 +52,26 @@ if batches is not None:
 ```
 
 The [batch reader](docs/behavior.md#read-indexed-batches) filters by topic,
-channel ID and time. It returns `None` when a recording needs a sequential
-reader or exceeds the configured read limit. For those recordings, use the
+channel ID and time. Set `validate_crcs=True` to check chunk CRCs and
+parse embedded schema and channel definitions in the same pass. The
+reader returns `None` when a recording needs a sequential reader or
+exceeds the configured read limit. For those recordings, use the
 [Python MCAP reader](https://mcap.dev/docs/python/mcap-apidoc/mcap.reader).
 The [integrity scan](docs/behavior.md#verify-indexed-chunks) checks indexed
 messages and stored chunk CRCs without building Python message objects.
+
+For timing queries, call [`open_timestamp_index(path)`](docs/behavior.md#read-indexed-timestamps)
+once per recording. Use `index.log_times(channel_id)` to get sorted nanoseconds
+without decompressing chunks. If either call returns `None`, read the messages
+instead.
 
 ## Read numeric ROS 2 data
 
 Use [decode_telemetry](docs/behavior.md#decode-imu-and-odometry-payloads)
 for standard `Imu` and `Odometry` CDR payloads. Each numeric field has a
-name, a fixed width and a buffer of doubles.
+name, a fixed width and a buffer of doubles. Pass `numeric_fields` to
+select just the paths you need. Set `include_child_frame_id=True`
+to also get the Odometry child frame strings as Arrow-compatible buffers.
 
 For `JointState`, use `read_joint_state_channel`.
 Pass an MCAP channel ID and an optional log-time window. Read the
@@ -83,6 +92,10 @@ video = codec.decode(message.data)
 repaired = codec.replace_data(message.data, new_payload)
 ```
 
+For one H.264 picture, `codec.inspect_h264(message.data)` reports keyframe
+status, parameter sets and reorder depth. Its `repaired_message` field holds
+the full encoded replacement only when the picture needs a delimiter.
+
 Foxglove protobuf and ROS 2 CDR channels are supported. CDR messages are read
 through the channel's schema, so fields a recorder added are preserved. See
 [standard messages](https://github.com/Hebbian-Robotics/mcap-tools/blob/main/docs/behavior.md#standard-messages).
@@ -92,7 +105,7 @@ through the channel's schema, so fields a recorder added are preserved. See
 Install the video extra, then select a camera topic:
 
 ```sh
-uv add 'hebbian-mcap[video]==0.2.2'
+uv add 'hebbian-mcap[video]==0.2.3'
 mcap-export recording.mcap front.mp4 --topic /cameras/front/video
 ```
 
@@ -117,7 +130,7 @@ writer and Rust crate do not need video codecs. `hebbian_mcap.h264` provides
 Annex B inspection and delimiter repair through [Framekit](crates/framekit/README.md),
 a standalone Rust crate in this workspace.
 
-With the local build, select a camera segment by passing `start_ns` and
+Select a camera segment by passing `start_ns` and
 `end_ns` to `export_mcap_camera`, or `--start-ns` and `--end-ns` to
 `mcap-export`. These are absolute MCAP log timestamps in nanoseconds. The
 start is included and the end excluded. Choose a configured keyframe as

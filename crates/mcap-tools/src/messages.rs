@@ -7,8 +7,8 @@ mod ros2msg;
 pub mod telemetry;
 
 pub use compressed_video::{
-    CompressedVideo, CompressedVideoCodec, ROS2_VIDEO_SCHEMA, ROS2_VIDEO_SCHEMA_NAME, VIDEO_SCHEMA,
-    VIDEO_SCHEMA_NAME, encode_compressed_video,
+    CompressedVideo, CompressedVideoCodec, H264Picture, ROS2_VIDEO_SCHEMA, ROS2_VIDEO_SCHEMA_NAME,
+    VIDEO_SCHEMA, VIDEO_SCHEMA_NAME, VideoInspectionError, VideoView, encode_compressed_video,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

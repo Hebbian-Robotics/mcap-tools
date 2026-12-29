@@ -38,10 +38,22 @@ it from the channel's `message_encoding` and its schema's encoding, name and dat
   declares them. `wstring` fields and `ros2idl` schemas are not supported.
 - CDR messages are read through the channel's schema, so fields a recorder
   added are located correctly. Little-endian and big-endian plain CDR are accepted.
-- Protobuf messages are read by Foxglove field numbers.
+- Protobuf messages are read by Foxglove field numbers. If the data field
+  repeats, the last occurrence supplies the picture.
 - Replacing a payload keeps the stored bytes of every other field, including
   fields outside the standard schema, and keeps a CDR message's byte order.
 - A protobuf message without a timestamp decodes to no timestamp.
+
+Use `codec.inspect_h264(message)` to inspect the video data without copying
+the picture into Python. It expects `format == "h264"` and one coded picture.
+Invalid messages, late or repeated access unit delimiters and other formats
+raise `ValueError`. The returned `H264Picture` reports `is_keyframe`,
+`has_parameter_sets` (both SPS and PPS) and `reorder_depth`. The caller
+decides whether to accept B-pictures or missing parameter sets.
+
+If the delimiter is missing, `picture.repaired_message` contains the complete
+encoded message with a delimiter prepended to the video field. Otherwise
+it is `None` and the original message can be reused.
 
 ## Read indexed batches
 
@@ -50,12 +62,33 @@ returns an iterator over `(channel_id, topic, log_times, publish_times, payloads
 Both timestamps are native-endian unsigned 64-bit nanosecond buffers, and
 `payloads` contains the original encoded messages as a list of bytes.
 Log times ascend within each channel. Ties follow file order. Channels with
-the same topic stay separate.
+the same topic stay separate. The reader sorts selected messages within
+each chunk and merges overlapping chunks by their next log time.
+
+Each payload is copied directly from the chunk into immutable Python
+`bytes` and stays valid after the reader advances or closes. The reader
+borrows uncompressed chunk data from the record buffer. It releases the
+GIL for file reads and decompression and holds it while placing a chunk's
+selected messages into Python bytes.
 
 Topic and channel selections intersect. Omit a filter to include everything,
 or pass an empty list to select nothing. Time bounds select log times in
-`[start_ns, end_ns)`. Set `validate_crcs=True` to verify the chunk CRCs of
-selected chunks. This check defaults to off.
+`[start_ns, end_ns)`. By default the reader uses the summary's definitions
+and skips schema and channel records inside chunks.
+
+The batch and single-channel readers skip unrelated chunks using the
+channel IDs in the summary. If a channel appears in more indexed chunks
+than it has messages, or a nonempty channel is absent from every index
+in a fully indexed recording, they filter the records themselves instead.
+This catches inconsistent counts. It cannot detect every incorrect index.
+
+Set `validate_crcs=True` to check stored chunk CRCs and parse the embedded
+schemas and channels while streaming. This applies to every record of those
+types in each selected chunk, including records outside the requested time
+window. Message channel IDs and nonzero channel schema IDs must resolve in
+the summary. `BatchReader.validates_definitions` reports whether these
+definition checks are enabled. To check all indexed chunks without
+collecting batches, call [`verify_integrity`](#verify-indexed-chunks).
 
 The reader flushes each channel after adding the message that reaches either
 `max_messages` (default 1,024) or `max_bytes` (default 32 MiB of payloads).
@@ -69,11 +102,33 @@ The reader returns `None` before iteration when the summary, statistics or
 chunk index cannot support the request within these limits. An error after
 iteration starts terminates the stream. Discard the iterator on failure.
 
+## Read indexed timestamps
+
+Open `index = open_timestamp_index(path)` once per recording. For each channel,
+`index.log_times(channel_id)` returns a sorted buffer of native-endian unsigned
+64-bit nanoseconds. Equal times stay in the result. Use
+`memoryview(buffer).cast("Q")` to access the values. The index holds the file
+open until you release it. Buffers remain usable independently.
+
+Opening returns `None` for incomplete summaries, summary records over
+256 MiB or missing message indexes.
+A lookup returns `None` for an absent or empty channel, inconsistent counts,
+invalid record lengths, offsets or time bounds, or a size limit. Each message
+index can occupy up to 1 MiB and one timestamp column up to 32 MiB. In those
+cases, read the messages to obtain the times.
+
+This operation trusts the recorded index. It skips payloads and chunk CRCs,
+so it can return timestamps even if a payload is damaged. Use
+[validated batches](#read-indexed-batches) when you need the message contents
+and CRC checks.
+
 ## Verify indexed chunks
 
 `verify_integrity(path)` decompresses the chunks referenced by the summary,
-checks each nonzero chunk CRC and reads message records against the recorded
-channels. It does not decode message payloads or verify attachments, unindexed
+checks each nonzero chunk CRC and parses schema, channel and message
+records. Message channel IDs and nonzero channel schema IDs must resolve
+in the summary. The scan does not compare individual message-index entries
+with message headers, decode payloads, or verify attachments, unindexed
 data or the data section CRC. It returns `None` on success. Invalid records
 raise `ValueError`, and filesystem failures raise `OSError`. A missing chunk
 index, unsupported compression or a record or chunk above 256 MiB requires
@@ -90,12 +145,29 @@ the recorded definition, including nested types, with standard
 The result maps field paths to `(width, values)`. The native-endian
 `float64` values follow payload order. Scalars such as
 `linear_acceleration.x` have width 1. Each `pose.covariance` row contains
-36 consecutive doubles. Header and frame identifiers are excluded.
+36 consecutive doubles. The default projection excludes the header and
+frame identifiers.
+
+Set `numeric_fields` to a list of exact paths to build only those columns.
+An omitted list selects all numeric fields. The decoder ignores unknown paths
+and returns each matching field once in schema order. It validates every
+complete CDR message even with `numeric_fields=[]`. Use that empty list with
+`include_child_frame_id=True` to read just the Odometry frame IDs.
+
+Pass `include_child_frame_id=True` to receive `(columns, child_frame_ids)`
+for a supported schema. For Odometry, `child_frame_ids` is a pair of buffers
+in Arrow string layout. The first contains native-endian signed 32-bit byte
+offsets starting at zero, one more offset than messages. The second contains
+the concatenated UTF-8 bytes in input order. Empty strings repeat the
+preceding offset. For Imu or strings exceeding the offset range in total,
+`child_frame_ids` is `None` and the numeric columns remain available.
 
 ```python
 from hebbian_mcap import decode_telemetry
 
-columns = decode_telemetry(schema.name, schema.data, payloads)
+columns = decode_telemetry(
+    schema.name, schema.data, payloads, numeric_fields=["linear_acceleration.x"]
+)
 if columns is not None and "linear_acceleration.x" in columns:
     width, values = columns["linear_acceleration.x"]
     acceleration_x = memoryview(values).cast("d")
@@ -113,7 +185,9 @@ MCAP record raises `ValueError`.
 
 Optional `start_ns` and `end_ns` select MCAP log times in the half-open
 interval `[start_ns, end_ns)`. The returned `JointStateChannel` holds the
-selected messages in log-time order, including repeated timestamps.
+selected messages in log-time order. Equal timestamps retain file order.
+If a message in a loaded chunk falls outside its advertised time range,
+the reader raises `ValueError`. Chunks excluded by the index are not inspected.
 `len(channel)` is zero if no messages match. The `maximum_chunk_bytes`
 limit (256 MiB by default) bounds individual records, decompressed chunks,
 and the ordering buffer. Exceeding this limit raises `BufferError`. Use a

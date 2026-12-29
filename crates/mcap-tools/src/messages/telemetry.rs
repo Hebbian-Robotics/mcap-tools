@@ -4,6 +4,7 @@ use super::{
     cdr::{CdrReader, append_native_doubles},
     ros2msg::{Arity, Field, FieldKind, MessageDefinitions},
 };
+use std::ops::Range;
 
 const COMMON: &str = "
 ===
@@ -92,13 +93,18 @@ fn collect_columns(
 pub struct TelemetryBatch {
     has_child_frame: bool,
     row_bytes: usize,
-    columns: Vec<TelemetryColumn>,
+    columns: Vec<(Range<usize>, TelemetryColumn)>,
 }
 
 impl TelemetryBatch {
     /// Returns None for unknown or nonstandard `ros2msg` schemas.
     #[must_use]
     pub fn for_schema(name: &str, data: &[u8]) -> Option<Self> {
+        Self::for_fields(name, data, |_| true)
+    }
+
+    /// Select numeric paths in wire order. Every CDR field is still validated.
+    pub fn for_fields(name: &str, data: &[u8], include: impl Fn(&str) -> bool) -> Option<Self> {
         let (standard, has_child_frame) = match name {
             "sensor_msgs/msg/Imu" | "sensor_msgs/Imu" => (IMU, false),
             "nav_msgs/msg/Odometry" | "nav_msgs/Odometry" => (ODOMETRY, true),
@@ -111,10 +117,15 @@ impl TelemetryBatch {
         let body = &layout.root_fields()[1 + usize::from(has_child_frame)..];
         let mut columns = Vec::new();
         collect_columns(&layout, body, "", &mut columns);
-        let row_bytes = columns
-            .iter()
-            .map(|column| column.width * size_of::<f64>())
-            .sum();
+        let mut row_bytes = 0;
+        let columns = columns
+            .into_iter()
+            .filter_map(|column| {
+                let start = row_bytes;
+                row_bytes += column.width * size_of::<f64>();
+                include(&column.path).then_some((start..row_bytes, column))
+            })
+            .collect();
         Some(Self {
             has_child_frame,
             row_bytes,
@@ -124,33 +135,46 @@ impl TelemetryBatch {
 
     /// Validate one complete CDR message before appending it to all columns.
     pub fn push(&mut self, payload: &[u8]) -> Result<(), MessageError> {
+        self.push_with_child_frame_id(payload).map(drop)
+    }
+
+    /// Whether this schema includes an Odometry child frame.
+    #[must_use]
+    pub fn has_child_frame_id(&self) -> bool {
+        self.has_child_frame
+    }
+
+    /// Append one validated numeric row and borrow its child frame ID when present.
+    pub fn push_with_child_frame_id<'row>(
+        &mut self,
+        payload: &'row [u8],
+    ) -> Result<Option<&'row str>, MessageError> {
         let mut reader = CdrReader::new(payload)?;
         reader.take(8)?; // Header.stamp
         reader.read_string()?; // Header.frame_id
-        if self.has_child_frame {
-            reader.read_string()?;
-        }
+        let child_frame_id = self
+            .has_child_frame
+            .then(|| reader.read_string())
+            .transpose()?;
         let swap_bytes = reader.needs_byte_swap();
-        let mut row = reader.take_aligned(size_of::<f64>(), self.row_bytes)?;
+        let row = reader.take_aligned(size_of::<f64>(), self.row_bytes)?;
         reader.finish()?;
 
-        for column in &mut self.columns {
+        for (range, column) in &mut self.columns {
             column
                 .values
-                .try_reserve(column.width * size_of::<f64>())
+                .try_reserve(range.len())
                 .map_err(|_| MessageError::OutOfRange("cannot allocate telemetry column"))?;
         }
-        for column in &mut self.columns {
-            let (bytes, rest) = row.split_at(column.width * size_of::<f64>());
-            row = rest;
-            append_native_doubles(&mut column.values, bytes, swap_bytes);
+        for (range, column) in &mut self.columns {
+            append_native_doubles(&mut column.values, &row[range.clone()], swap_bytes);
         }
-        Ok(())
+        Ok(child_frame_id)
     }
 
     /// Consume the batch, returning its columns in wire order.
     #[must_use]
     pub fn into_columns(self) -> Vec<TelemetryColumn> {
-        self.columns
+        self.columns.into_iter().map(|(_, column)| column).collect()
     }
 }

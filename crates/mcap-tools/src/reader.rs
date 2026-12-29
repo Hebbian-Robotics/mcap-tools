@@ -4,12 +4,14 @@ pub mod camera;
 mod chunk;
 pub mod integrity;
 mod joint_state;
+mod timestamps;
 pub use joint_state::JointStateChannel;
+pub use timestamps::TimestampIndex;
 #[cfg(test)]
 mod tests;
 use mcap::{
     Summary,
-    records::{MessageHeader, Record, op},
+    records::{ChunkIndex, MessageHeader, Record, op},
     sans_io::summary_reader::{SummaryReadEvent, SummaryReader, SummaryReaderOptions},
 };
 use std::{
@@ -134,7 +136,38 @@ struct ChunkBuffers {
     unpacked: Vec<u8>,
 }
 
-type Position = (u64, u64);
+#[derive(Clone, Copy)]
+struct Position {
+    offset: u64,
+    start: u64,
+    end: u64,
+}
+
+impl From<&ChunkIndex> for Position {
+    fn from(index: &ChunkIndex) -> Self {
+        Self {
+            offset: index.chunk_start_offset,
+            start: index.message_start_time,
+            end: index.message_end_time,
+        }
+    }
+}
+
+impl Position {
+    fn order(self) -> (u64, u64) {
+        (self.start, self.offset)
+    }
+
+    fn check_time(self, time: u64) -> Result<()> {
+        if !(self.start..=self.end).contains(&time) {
+            return Err(ReadError::Invalid(
+                "message disagrees with chunk time bounds",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Recording {
     pub fn open(path: impl AsRef<Path>, maximum_chunk_bytes: usize) -> Result<Self> {
         let mut file = BufReader::new(File::open(path)?);
@@ -150,6 +183,89 @@ impl Recording {
     #[must_use]
     pub fn summary(&self) -> &Summary {
         &self.summary
+    }
+
+    // Check summary counts and physical extents once before trusting a chunk
+    // selection. Time ranges may overlap, file locations may not.
+    fn validate_chunk_indexes(&mut self) -> Option<()> {
+        let summary = &mut self.summary;
+        let stats = summary.stats.as_ref()?;
+        if summary.chunk_indexes.is_empty()
+            || summary.chunk_indexes.len() != stats.chunk_count as usize
+            || summary.channels.len() != stats.channel_count as usize
+            || summary.schemas.len() != usize::from(stats.schema_count)
+            || stats
+                .channel_message_counts
+                .keys()
+                .any(|id| !summary.channels.contains_key(id))
+            || stats
+                .channel_message_counts
+                .values()
+                .copied()
+                .try_fold(0_u64, u64::checked_add)?
+                != stats.message_count
+        {
+            return None;
+        }
+        let chunks = &mut summary.chunk_indexes;
+        chunks.sort_unstable_by_key(|index| index.chunk_start_offset);
+        let mut previous_end = mcap::MAGIC.len() as u64;
+        for index in chunks {
+            let start = index.chunk_start_offset;
+            let end = start.checked_add(index.chunk_length)?;
+            if start < previous_end
+                || end > self.length
+                || index
+                    .compressed_data_offset()
+                    .ok()?
+                    .checked_add(index.compressed_size)?
+                    != end
+                || index.message_start_time > index.message_end_time
+                || index
+                    .message_index_offsets
+                    .keys()
+                    .any(|id| !summary.channels.contains_key(id))
+            {
+                return None;
+            }
+            previous_end = end.checked_add(index.message_index_length)?;
+            if previous_end > self.length {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    // Each channel in a chunk index has at least one message there. If the
+    // summary contradicts that bound, keep time pruning and filter by the
+    // actual message headers instead. An unindexed chunk can hide any ID.
+    fn can_prune_channels(&self) -> bool {
+        let Some(stats) = &self.summary.stats else {
+            return true;
+        };
+        let mut indexed_chunks = BTreeMap::<u16, u64>::new();
+        let mut fully_indexed = true;
+        for chunk in &self.summary.chunk_indexes {
+            fully_indexed &= !chunk.message_index_offsets.is_empty();
+            for &channel in chunk.message_index_offsets.keys() {
+                let count = indexed_chunks.entry(channel).or_default();
+                *count += 1;
+                if *count
+                    > stats
+                        .channel_message_counts
+                        .get(&channel)
+                        .copied()
+                        .unwrap_or(0)
+                {
+                    return false;
+                }
+            }
+        }
+        !fully_indexed
+            || stats
+                .channel_message_counts
+                .iter()
+                .all(|(channel, &messages)| messages == 0 || indexed_chunks.contains_key(channel))
     }
 
     fn record(
@@ -212,15 +328,14 @@ impl Recording {
         if !validate_crcs {
             header.uncompressed_crc = 0;
         }
-        chunk::unpack(&header, &data, self.limit, &mut buffers.unpacked).map_err(|error| {
+        chunk::unpack(&header, data, self.limit, &mut buffers.unpacked).map_err(|error| {
             match error {
                 // The codecs implement Read over in-memory bytes. These errors
                 // describe malformed data, never an I/O failure on the recording.
                 ReadError::Io(_) => ReadError::Invalid("chunk decompression failed"),
                 other => other,
             }
-        })?;
-        Ok(&buffers.unpacked)
+        })
     }
 
     fn sequential(&mut self, channel: u16, window: &RangeInclusive<u64>) -> Result<Vec<Position>> {
@@ -244,12 +359,20 @@ impl Recording {
                         if header.message_start_time <= *window.end()
                             && header.message_end_time >= *window.start() =>
                     {
-                        positions.push((header.message_start_time, offset));
+                        positions.push(Position {
+                            offset,
+                            start: header.message_start_time,
+                            end: header.message_end_time,
+                        });
                     }
                     Record::Message { header, .. }
                         if header.channel_id == channel && window.contains(&header.log_time) =>
                     {
-                        positions.push((header.log_time, offset));
+                        positions.push(Position {
+                            offset,
+                            start: header.log_time,
+                            end: header.log_time,
+                        });
                     }
                     _ => {}
                 }
@@ -263,10 +386,12 @@ impl Recording {
         let mut positions = if self.summary.chunk_indexes.is_empty() {
             self.sequential(channel, &window)?
         } else {
+            let prune_channels = self.can_prune_channels();
             let mut seen = HashSet::new();
             let mut positions = Vec::new();
             for index in &self.summary.chunk_indexes {
-                if !index.message_index_offsets.is_empty()
+                if prune_channels
+                    && !index.message_index_offsets.is_empty()
                     && !index.message_index_offsets.contains_key(&channel)
                 {
                     continue;
@@ -279,12 +404,12 @@ impl Recording {
                 if index.message_start_time <= *window.end()
                     && index.message_end_time >= *window.start()
                 {
-                    positions.push((index.message_start_time, index.chunk_start_offset));
+                    positions.push(Position::from(index));
                 }
             }
             positions
         };
-        positions.sort_unstable();
+        positions.sort_unstable_by_key(|position| position.order());
         self.summary = Summary::default();
         let cursor = ChannelCursor {
             recording: self,
@@ -341,11 +466,12 @@ struct ChannelCursor {
 impl ChannelCursor {
     fn enqueue(
         &mut self,
-        offset: u64,
+        position: Position,
         record_offset: usize,
         header: MessageHeader,
         data: &[u8],
     ) -> Result<()> {
+        position.check_time(header.log_time)?;
         if header.channel_id == self.channel && self.window.contains(&header.log_time) {
             let bytes = buffered_message_bytes(data);
             if bytes > self.recording.limit - self.buffered_bytes {
@@ -355,14 +481,15 @@ impl ChannelCursor {
             }
             self.buffered_bytes += bytes;
             self.pending.insert(
-                (header.log_time, offset, record_offset),
+                (header.log_time, position.offset, record_offset),
                 (header, data.to_vec()),
             );
         }
         Ok(())
     }
 
-    fn load(&mut self, offset: u64) -> Result<()> {
+    fn load(&mut self, position: Position) -> Result<()> {
+        let offset = position.offset;
         self.recording.file.seek(SeekFrom::Start(offset))?;
         let mut body = Vec::new();
         let opcode = self.recording.record(offset, None, &mut body)?;
@@ -370,19 +497,19 @@ impl ChannelCursor {
             return Err(ReadError::Invalid("expected a chunk or message"));
         }
         match mcap::parse_record(opcode, &body)? {
-            Record::Message { header, data } => self.enqueue(offset, 0, header, &data)?,
+            Record::Message { header, data } => self.enqueue(position, 0, header, &data)?,
             Record::Chunk { header, data } => {
                 let mut unpacked = Vec::new();
-                chunk::unpack(&header, &data, self.recording.limit, &mut unpacked)?;
+                let records = chunk::unpack(&header, data, self.recording.limit, &mut unpacked)?;
                 visit_chunk_records(
-                    &unpacked,
+                    records,
                     self.recording.limit,
                     |record_offset, opcode, body| {
                         if opcode == op::MESSAGE
                             && let Record::Message { header, data } =
                                 mcap::parse_record(opcode, body)?
                         {
-                            self.enqueue(offset, record_offset, header, &data)?;
+                            self.enqueue(position, record_offset, header, &data)?;
                         }
                         Ok(())
                     },
@@ -395,16 +522,16 @@ impl ChannelCursor {
 
     /// Hold overlapping chunks only until no unread chunk can precede the next message.
     fn read_next(&mut self) -> Result<Option<BufferedMessage>> {
-        while let Some(&(start, offset)) = self.positions.as_slice().first() {
+        while let Some(&position) = self.positions.as_slice().first() {
             if self
                 .pending
                 .first_key_value()
-                .is_some_and(|(&(time, ..), _)| time < start)
+                .is_some_and(|(&(time, offset, _), _)| (time, offset) < position.order())
             {
                 break;
             }
             self.positions.next();
-            self.load(offset)?;
+            self.load(position)?;
         }
         Ok(self.pending.pop_first().map(|(_, message)| {
             self.buffered_bytes -= buffered_message_bytes(&message.1);

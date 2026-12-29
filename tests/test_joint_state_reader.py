@@ -4,7 +4,14 @@ from pathlib import Path
 from struct import pack
 
 import pytest
-from hebbian_mcap import JOINT_STATE_SCHEMA, decode_joint_states, read_joint_state_channel
+from hebbian_mcap import (
+    JOINT_STATE_SCHEMA,
+    decode_joint_states,
+    open_batches,
+    read_joint_state_channel,
+)
+from mcap.data_stream import RecordBuilder
+from mcap.reader import make_reader
 from mcap.writer import Writer
 from mcap_ros2.writer import serialize_dynamic
 
@@ -121,3 +128,36 @@ def test_joint_state_reader_honors_chunk_limit_before_decoding(tmp_path: Path) -
     channel = read_joint_state_channel(recording, selected, maximum_chunk_bytes=65536)
     assert channel is not None
     assert len(channel) == 100
+
+
+def test_contradictory_channel_index_cannot_hide_selected_messages(tmp_path: Path) -> None:
+    recording = tmp_path / "wrong-channel.mcap"
+    payload = encode_cdr({"name": ["elbow"], "position": [0.5]})
+    with recording.open("wb") as output:
+        writer = Writer(output, chunk_size=1, enable_crcs=False)
+        writer.start(profile="ros2")
+        schema = writer.register_schema(JOINT_STATE_TYPE, "ros2msg", JOINT_STATE_SCHEMA)
+        selected = writer.register_channel("/joint", "cdr", schema)
+        other = writer.register_channel("/other", "cdr", schema)
+        writer.add_message(selected, 1, payload, 1)
+        writer.add_message(other, 2, encode_cdr({"name": ["wrist"]}), 2)
+        writer.finish()
+
+    # Both chunks now claim the one message on /other. The records are intact.
+    with recording.open("rb") as stream:
+        summary = make_reader(stream).get_summary()
+        assert summary is not None
+        chunk = summary.chunk_indexes[0]
+    original = RecordBuilder()
+    chunk.write(original)
+    chunk.message_index_offsets[other] = chunk.message_index_offsets.pop(selected)
+    damaged = RecordBuilder()
+    chunk.write(damaged)
+    recording.write_bytes(recording.read_bytes().replace(original.end(), damaged.end(), 1))
+
+    batches = open_batches(recording, topics=["/joint"], validate_crcs=True)
+    assert batches is not None
+    assert [rows for *_, rows in batches] == [[payload]]
+    channel = read_joint_state_channel(recording, selected)
+    assert channel is not None
+    assert channel.raw() == [payload]

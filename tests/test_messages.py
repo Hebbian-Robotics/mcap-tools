@@ -255,3 +255,25 @@ def test_joint_state_rejects_inputs_that_would_corrupt_the_message(
 ) -> None:
     with pytest.raises(ValueError, match=error_pattern):
         encode_joint_state(timestamp, frame_id, names, positions)
+
+
+@pytest.mark.parametrize("encoding", ["protobuf", "cdr"])
+def test_video_inspection_repairs_only_a_missing_picture_delimiter(encoding: str) -> None:
+    codec = _protobuf_codec() if encoding == "protobuf" else _ros2_codec()
+    picture = b"\x00\x00\x01\x67sps\x00\x00\x01\x68pps\x00\x00\x01\x65\xb0"
+    message = encode_compressed_video(123, "front", picture, "h264", encoding)
+    # A recorder-specific protobuf extension may itself contain an Annex B delimiter.
+    if encoding == "protobuf":
+        message += b"\x4a\x04\x00\x00\x01\x09"
+    inspected = codec.inspect_h264(message)
+    assert inspected.is_keyframe
+    assert inspected.has_parameter_sets
+    assert inspected.reorder_depth == 0
+    repaired = inspected.repaired_message
+    assert repaired is not None
+    assert codec.replace_data(repaired, picture) == message
+    assert codec.inspect_h264(repaired).repaired_message is None
+    with pytest.raises(ValueError, match="2 access units"):
+        codec.inspect_h264(
+            codec.replace_data(repaired, b"\x00\x00\x01\x09\xf0" + codec.decode(repaired).data)
+        )

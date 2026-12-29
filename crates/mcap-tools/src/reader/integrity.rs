@@ -2,8 +2,8 @@
 
 use super::{ReadError, Recording, Result, visit_chunk_records};
 use mcap::{
-    McapError, Summary,
-    records::{Record, op},
+    McapError,
+    records::{MessageHeader, Record, op},
 };
 use std::path::Path;
 
@@ -22,26 +22,40 @@ pub fn verify_integrity(path: impl AsRef<Path>, maximum_chunk_bytes: usize) -> R
     let mut buffers = super::ChunkBuffers::default();
     for index in std::mem::take(&mut recording.summary.chunk_indexes) {
         let unpacked = recording.read_chunk(index.chunk_start_offset, true, &mut buffers)?;
-        visit_chunk_records(unpacked, recording.limit, |_, opcode, body| {
-            check_record(&recording.summary, opcode, body)
-        })?;
+        recording.visit_chunk_messages(unpacked, true, |_, _| Ok(()))?;
     }
     Ok(())
 }
 
-fn check_record(summary: &Summary, opcode: u8, body: &[u8]) -> Result<()> {
-    if !matches!(opcode, op::MESSAGE | op::CHANNEL | op::SCHEMA) {
-        return Ok(());
-    }
-    match mcap::parse_record(opcode, body)? {
-        Record::Message { header, .. } if !summary.channels.contains_key(&header.channel_id) => {
-            Err(McapError::UnknownChannel(header.sequence, header.channel_id).into())
-        }
-        Record::Channel(channel)
-            if channel.schema_id != 0 && !summary.schemas.contains_key(&channel.schema_id) =>
-        {
-            Err(McapError::UnknownSchema(channel.topic, channel.schema_id).into())
-        }
-        _ => Ok(()),
+impl Recording {
+    pub(super) fn visit_chunk_messages(
+        &self,
+        unpacked: &[u8],
+        check_definitions: bool,
+        mut visit: impl FnMut(MessageHeader, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        visit_chunk_records(unpacked, self.limit, |_, opcode, body| {
+            let definition = matches!(opcode, op::CHANNEL | op::SCHEMA);
+            if opcode != op::MESSAGE && !(check_definitions && definition) {
+                return Ok(());
+            }
+            match mcap::parse_record(opcode, body)? {
+                Record::Message { header, data } => {
+                    if !self.summary.channels.contains_key(&header.channel_id) {
+                        return Err(
+                            McapError::UnknownChannel(header.sequence, header.channel_id).into(),
+                        );
+                    }
+                    visit(header, &data)
+                }
+                Record::Channel(channel)
+                    if channel.schema_id != 0
+                        && !self.summary.schemas.contains_key(&channel.schema_id) =>
+                {
+                    Err(McapError::UnknownSchema(channel.topic, channel.schema_id).into())
+                }
+                _ => Ok(()),
+            }
+        })
     }
 }

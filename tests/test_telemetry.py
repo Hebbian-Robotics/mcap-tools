@@ -90,6 +90,16 @@ def test_imu_mixed_byte_orders_preserve_scalar_and_covariance_rows() -> None:
     assert columns["angular_velocity.y"] == (1, pack("=2d", 3.5, 14))
     assert columns["linear_acceleration.z"] == (1, pack("=2d", 9.81, 27))
     assert columns["linear_acceleration_covariance"] == (9, pack("=18d", *range(9), *range(28, 37)))
+    selected = decode_telemetry(
+        IMU,
+        IMU_SCHEMA,
+        [first, second],
+        numeric_fields=["linear_acceleration_covariance", "missing", "orientation.w"],
+    )
+    assert selected == {
+        "orientation.w": columns["orientation.w"],
+        "linear_acceleration_covariance": columns["linear_acceleration_covariance"],
+    }
 
 
 def test_odometry_follows_nested_field_paths_after_both_frame_ids() -> None:
@@ -110,6 +120,17 @@ def test_odometry_follows_nested_field_paths_after_both_frame_ids() -> None:
     )
     columns = decode_telemetry(ODOMETRY, ODOMETRY_SCHEMA, [message])
     assert columns is not None
+    projected = decode_telemetry(
+        ODOMETRY,
+        ODOMETRY_SCHEMA,
+        [message, encode({}), encode({"child_frame_id": "café"})],
+        include_child_frame_id=True,
+        numeric_fields=[],
+    )
+    assert projected is not None
+    numeric, child_frame_ids = projected
+    assert child_frame_ids == (pack("=4i", 0, 9, 9, 14), "base_linkcafé".encode())
+    assert numeric == {}
     assert columns["pose.pose.position.x"] == (1, pack("=d", 3.25))
     assert columns["pose.pose.orientation.w"] == (1, pack("=d", -1.0))
     assert columns["pose.covariance"] == (36, pack("=36d", *range(36)))
@@ -124,8 +145,9 @@ def test_unsupported_schemas_fall_back_before_reading_payloads() -> None:
     assert decode_telemetry("custom_msgs/Imu", IMU_SCHEMA, [b""]) is None
 
 
-def test_malformed_message_reports_its_input_index() -> None:
+@pytest.mark.parametrize("fields", [None, [], ["orientation.w"]])
+def test_malformed_message_reports_its_input_index(fields: list[str] | None) -> None:
     encode = serialize_dynamic(IMU, IMU_SCHEMA.decode())[IMU]
     message = encode({})
     with pytest.raises(ValueError, match=r"message 1: .*CDR"):
-        decode_telemetry(IMU, IMU_SCHEMA, [message, message[:-1]])
+        decode_telemetry(IMU, IMU_SCHEMA, [message, message[:-1]], numeric_fields=fields)
