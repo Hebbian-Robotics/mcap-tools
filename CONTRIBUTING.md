@@ -50,7 +50,9 @@ machine-local so portable wheel builds do not require a particular linker.
 
 ## CI scope and caching
 
-Documentation-only changes run local link checks. For native changes, CI builds
+Documentation-only changes run local link checks. If `crates/framekit/README.md`
+changes without a native build, CI also runs its Rust example on Linux
+with `cargo test --locked -p framekit --doc`. For native changes, CI builds
 one ABI3 wheel on each of Linux, macOS, and Windows using Python 3.12. Each job
 installs its wheel into separate Python 3.12 and 3.15 environments for the full
 Python suite and smoke-tests the base install on both versions. Rust formatting,
@@ -82,8 +84,9 @@ lifecycle and export rules in [the behavior reference](docs/behavior.md). Use
 sentence-case headings and descriptive links to official specifications and APIs.
 
 Check local links with `lychee --offline --include-fragments=anchor-only README.md
-CONTRIBUTING.md docs/*.md crates/mcap-tools/README.md typescript/README.md`. Remove `--offline` to
-check external references. Link checking does not check spelling.
+CONTRIBUTING.md docs/*.md crates/*/README.md typescript/README.md`.
+Remove `--offline` to check external references. Link checking does not
+check spelling.
 
 ## Release and commit history
 

@@ -36,6 +36,7 @@ jobs:
       code: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.code == 'true' }}
       browser: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.browser == 'true' }}
       docs: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.docs == 'true' }}
+      framekit_readme: ${{ steps.filter.outputs.framekit_readme }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'push'
@@ -72,6 +73,8 @@ jobs:
               - '**/*.md'
               - 'LICENSE*'
               - 'NOTICE*'
+            framekit_readme:
+              - 'crates/framekit/README.md'
   docs:
     needs: changes
     if: needs.changes.outputs.docs == 'true'
@@ -83,7 +86,11 @@ jobs:
       - uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
         with:
           output: ${{ runner.temp }}/documentation-links.md
-          args: --offline --include-fragments=anchor-only README.md CONTRIBUTING.md docs/*.md crates/mcap-tools/README.md typescript/README.md
+          args: --offline --include-fragments=anchor-only README.md CONTRIBUTING.md docs/*.md crates/*/README.md typescript/README.md
+      # Native builds already run this example as part of cargo test.
+      - name: Test the Framekit README example
+        if: needs.changes.outputs.framekit_readme == 'true' && needs.changes.outputs.code != 'true'
+        run: cargo test --locked -p framekit --doc
   rust-checks:
     needs: changes
     if: needs.changes.outputs.code == 'true'
