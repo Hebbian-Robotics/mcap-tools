@@ -174,6 +174,25 @@ test("a read larger than a cached page returns every requested byte", async () =
   );
 });
 
+test("cancelling an uncached range during download preserves the cancellation reason", async () => {
+  const content = new Uint8Array(4 * 1024 * 1024 + 1);
+  const seek = new AbortController();
+  await withRecording(
+    content,
+    () => {
+      seek.abort();
+      return "partial";
+    },
+    async (readable) => {
+      await expect(
+        readable
+          .read(0n, BigInt(content.length), seek.signal)
+          .then((bytes) => bytes.length),
+      ).rejects.toMatchObject({ name: "AbortError" });
+    },
+  );
+});
+
 test("denied reads fail immediately and leave the reader usable after access is restored", async () => {
   await withRecording(
     Buffer.from("recording bytes"),
@@ -275,21 +294,27 @@ test("a sparse scan overlaps bounded requests for only the selected chunks and t
   );
 });
 
-test("a failed speculative read surfaces on demand and can be retried", async () => {
+test("a retried scan recovers from both requested and speculative access failures", async () => {
   const { content, samples } = await interleavedRecording();
-  let denied: string | undefined;
+  let allowed: string | undefined;
   await withRecording(
     content,
-    (_, range) => (range === denied ? 403 : "partial"),
+    async (_, range): Promise<RangeResponse> => {
+      // A slow first response lets the speculative requests fail before the
+      // reader needs them.
+      if (range === allowed) await setTimeout(50);
+      else if (allowed) return 403;
+      return "partial";
+    },
     async (readable) => {
       const reader = await McapIndexedReader.Initialize({ readable });
-      const second = reader.chunkIndexes.find(
+      const first = reader.chunkIndexes.find(
         (chunk) =>
           chunk.messageIndexOffsets.has(samples) &&
-          chunk.messageStartTime === 2n,
+          chunk.messageStartTime === 1n,
       );
-      if (!second) throw new Error("Missing second sample");
-      denied = chunkRange(second);
+      if (!first) throw new Error("Missing first sample");
+      allowed = chunkRange(first);
       const topics = ["/samples"];
       const readOptions = sparseChunkReads(reader, topics);
       const stream = reader.readMessages({
@@ -299,13 +324,14 @@ test("a failed speculative read surfaces on demand and can be retried", async ()
       });
       expect((await stream.next()).value).toMatchObject({ sequence: 1 });
       await expect(stream.next()).rejects.toThrow(RemoteFileError);
-      denied = undefined;
+      allowed = undefined;
       const retry = reader.readMessages({
         topics,
         readOptions,
         startingAt: 2n,
       });
       expect((await retry.next()).value).toMatchObject({ sequence: 2 });
+      expect((await retry.next()).value).toMatchObject({ sequence: 3 });
     },
   );
 });

@@ -60,8 +60,8 @@ topics, an inclusive start and an exclusive end in nanoseconds, and returns
 the topic, log time and protobuf bytes of each message. Give each segment
 a unique ID, a topic, its first and last frame times (both inclusive) and
 its dimensions. If the last image stays visible after capture, set
-`displayUntilNanoseconds` to its exclusive display end. Request all cameras for the same interval together so the
-reader can share chunk decompression. If the initial two seconds of lookback
+`displayUntilNanoseconds` to its exclusive display end. Request all cameras for the
+same interval together so the reader can share chunk decompression. If the initial two seconds of lookback
 contain no usable keyframe, the search extends back toward the segment start.
 Each segment has a 64 MiB limit on messages before the requested start. A
 segment that exceeds this limit returns an error.
@@ -72,7 +72,8 @@ the first frame time in seconds. A bad segment returns an error for its ID.
 A source read failure rejects the whole window. Abort obsolete reads on seek.
 The supplied signal is checked between messages and segments. Pass the
 iterator's fourth argument, the signal, as `readOptions` to stop scheduling
-HTTP pages after cancellation. Existing shared page downloads may finish.
+HTTP pages after cancellation. Cancellation stops uncached range downloads
+larger than 4 MiB. Existing shared page downloads may finish.
 
 `RecordingClock` coordinates `SyncedClip` objects against one Unix-seconds
 clock. It pauses time while active clips load, lets failed clips stop blocking

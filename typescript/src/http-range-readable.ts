@@ -20,10 +20,14 @@ const http = ky.create({
 /** A failed remote read is distinct from a malformed or unindexed MCAP. */
 export class RemoteFileError extends Error {}
 
-async function remoteRead<T>(operation: () => Promise<T>): Promise<T> {
+async function remoteRead<T>(
+  operation: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
   try {
     return await operation();
   } catch (error) {
+    signal?.throwIfAborted();
     if (error instanceof RemoteFileError) throw error;
     const status =
       error instanceof HTTPError ? ` (HTTP ${error.response.status})` : "";
@@ -46,8 +50,12 @@ async function readRange(
   start: bigint,
   end: bigint,
   size: bigint,
+  signal?: AbortSignal,
 ): Promise<Uint8Array> {
   const response = await http.get(url, {
+    signal,
+    // Bound malformed responses while allowing HTTP error bodies on tiny reads.
+    maxResponseSize: Math.max(Number(PAGE_BYTES), Number(end - start)),
     headers: { Range: `bytes=${start}-${end - 1n}` },
   });
   if (response.status !== 206) {
@@ -170,9 +178,12 @@ export function httpRangeReadable(url: string): IReadable {
     const request = remoteRead(() => readRange(url, start, end, fileLength));
     chunks.set(key, request);
     active.add(request);
-    // Speculative failures surface only when the reader asks for these bytes.
+    // A failed prefetch may have no caller to evict it before the next scan.
     const finished = () => active.delete(request);
-    void request.then(finished, finished);
+    void request.then(finished, () => {
+      finished();
+      if (chunks.peek(key) === request) chunks.delete(key);
+    });
     return request;
   }
 
@@ -189,12 +200,7 @@ export function httpRangeReadable(url: string): IReadable {
         void fetchChunk(ahead, fileLength);
       ahead = ahead.next;
     }
-    try {
-      return await requested;
-    } catch (error) {
-      chunks.delete(key);
-      throw error;
-    }
+    return requested;
   }
 
   return {
@@ -209,10 +215,14 @@ export function httpRangeReadable(url: string): IReadable {
       if (length === 0n) return new Uint8Array();
       const end = offset + length;
       const fileLength = await size();
+      signal?.throwIfAborted();
       if (end > fileLength)
         throw new RangeError("Byte range extends past the end of the file");
       if (length > PAGE_BYTES)
-        return remoteRead(() => readRange(url, offset, end, fileLength));
+        return remoteRead(
+          () => readRange(url, offset, end, fileLength, signal),
+          signal,
+        );
 
       const range =
         options instanceof SparseRanges ? options.get(offset) : undefined;
