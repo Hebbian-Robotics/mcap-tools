@@ -22,8 +22,8 @@ assert_eq!(last.elapsed, Milliseconds(80));
 - Use `h264::access_units::split` for delimiter-framed streams.
 - Use `h264::access_units::inspect` for a complete camera picture.
   Prepend `repair_prefix()` to the original bytes to provide a missing
-  delimiter. Call `validate_for_remux()` to reject misplaced delimiters,
-  multiple units and B-pictures.
+  delimiter. Call `validate_delimiters()` to reject late or repeated
+  delimiters. `validate_for_remux()` also rejects B-pictures.
 - Use `h264::access_units::RemuxState` to track SPS and PPS changes for a
   stream that starts on a configured keyframe.
 - Use `image::compressed_layout` to check PNG and JPEG dimensions before

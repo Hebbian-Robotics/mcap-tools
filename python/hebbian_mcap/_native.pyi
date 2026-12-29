@@ -1,12 +1,20 @@
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from types import TracebackType
-from typing import IO, Literal, Self, final
+from typing import IO, Literal, Self, final, overload
 
 from ._writer import ChannelId, SchemaId
 
 @final
+class TimestampIndex:
+    def log_times(self, channel_id: int) -> bytes | None: ...
+
+def open_timestamp_index(path: str | Path) -> TimestampIndex | None: ...
+
+@final
 class BatchReader:
+    @property
+    def validates_definitions(self) -> bool: ...
     def __iter__(self) -> Self: ...
     def __next__(self) -> tuple[int, str, bytes, bytes, list[bytes]]: ...
 
@@ -22,9 +30,24 @@ def open_batches(
     validate_crcs: bool = False,
     maximum_chunk_bytes: int = 268435456,
 ) -> BatchReader | None: ...
+@overload
 def decode_telemetry(
-    schema_name: str, schema_data: bytes, payloads: list[bytes]
+    schema_name: str,
+    schema_data: bytes,
+    payloads: list[bytes],
+    *,
+    include_child_frame_id: Literal[False] = False,
+    numeric_fields: list[str] | None = None,
 ) -> dict[str, tuple[int, bytes]] | None: ...
+@overload
+def decode_telemetry(
+    schema_name: str,
+    schema_data: bytes,
+    payloads: list[bytes],
+    *,
+    include_child_frame_id: Literal[True],
+    numeric_fields: list[str] | None = None,
+) -> tuple[dict[str, tuple[int, bytes]], tuple[bytes, bytes] | None] | None: ...
 def verify_integrity(path: str | Path) -> None: ...
 
 class NativeWriter:
@@ -89,11 +112,23 @@ class CompressedVideo:
     def format(self) -> str: ...
 
 @final
+class H264Picture:
+    @property
+    def is_keyframe(self) -> bool: ...
+    @property
+    def has_parameter_sets(self) -> bool: ...
+    @property
+    def reorder_depth(self) -> int: ...
+    @property
+    def repaired_message(self) -> bytes | None: ...
+
+@final
 class CompressedVideoCodec:
     def __init__(
         self, message_encoding: str, schema_encoding: str, schema_name: str, schema_data: bytes
     ) -> None: ...
     def decode(self, message: bytes) -> CompressedVideo: ...
+    def inspect_h264(self, message: bytes) -> H264Picture: ...
     def replace_data(self, message: bytes, data: bytes) -> bytes: ...
 
 def encode_compressed_video(

@@ -4,7 +4,7 @@ from pathlib import Path
 from struct import pack
 
 import pytest
-from hebbian_mcap import open_batches
+from hebbian_mcap import open_batches, open_timestamp_index
 from mcap.writer import CompressionType, IndexType, Writer
 
 
@@ -87,6 +87,7 @@ def test_incomplete_index_declines_before_iteration(
         writer.finish()
 
     assert open_batches(path) is None
+    assert open_timestamp_index(path) is None
 
 
 def test_only_selected_overlapping_chunks_count_toward_the_limit(tmp_path: Path) -> None:
@@ -110,7 +111,7 @@ def test_only_selected_overlapping_chunks_count_toward_the_limit(tmp_path: Path)
     assert list(disjoint) == []
 
 
-def test_late_crc_failure_is_terminal_and_does_not_hide_the_first_batch(tmp_path: Path) -> None:
+def test_crc_failure_preserves_the_earlier_batch_at_the_same_timestamp(tmp_path: Path) -> None:
     path = tmp_path / "damaged.mcap"
     with path.open("wb") as stream:
         writer = Writer(
@@ -119,7 +120,7 @@ def test_late_crc_failure_is_terminal_and_does_not_hide_the_first_batch(tmp_path
         writer.start()
         channel = writer.register_channel("/camera", "raw", 0)
         writer.add_message(channel, 1, b"frame1", 1)
-        writer.add_message(channel, 2, b"frame2", 2)
+        writer.add_message(channel, 1, b"frame2", 2)
         writer.finish()
     path.write_bytes(path.read_bytes().replace(b"frame2", b"broken"))
 

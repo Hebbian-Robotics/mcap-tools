@@ -4,7 +4,7 @@ from pathlib import Path
 from struct import pack_into
 
 import pytest
-from hebbian_mcap import verify_integrity
+from hebbian_mcap import open_batches, verify_integrity
 from mcap.reader import make_reader
 from mcap.records import ChunkIndex
 from mcap.writer import CompressionType, Writer
@@ -62,6 +62,33 @@ def test_a_valid_crc_does_not_hide_an_unknown_message_channel(tmp_path: Path) ->
         writer.add_message(42, 1, b"missing channel", 1)
         writer.finish()
     with pytest.raises(ValueError, match="unknown channel 42"):
+        verify_integrity(path)
+
+
+@pytest.mark.parametrize("definition", [b"State", b"/camera"], ids=["schema", "channel"])
+def test_checked_reads_parse_definitions_in_selected_chunks(
+    tmp_path: Path, definition: bytes
+) -> None:
+    path = tmp_path / "malformed-definition.mcap"
+    _write_chunks(path, CompressionType.NONE, crcs=False)
+    # Corrupt UTF-8 in the first chunk, leaving its summary copy intact.
+    contents = path.read_bytes()
+    path.write_bytes(contents.replace(definition, b"\xff" + definition[1:], 1))
+
+    camera = open_batches(path, topics=["/camera"], validate_crcs=True)
+    assert camera is not None
+    assert [payloads for *_, payloads in camera] == [[b"frame"]]
+    unchecked = open_batches(path, topics=["/state"])
+    assert unchecked is not None
+    assert not unchecked.validates_definitions
+    assert [payloads for *_, payloads in unchecked] == [[b"{}"]]
+
+    state = open_batches(path, topics=["/state"], validate_crcs=True)
+    assert state is not None
+    assert state.validates_definitions
+    with pytest.raises(ValueError, match="parse"):
+        next(state)
+    with pytest.raises(ValueError, match="parse"):
         verify_integrity(path)
 
 

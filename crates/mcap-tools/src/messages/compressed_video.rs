@@ -4,6 +4,7 @@ use super::{
     cdr::{CdrReader, CdrWriter, string_text},
     ros2msg::{Arity, Field, FieldKind, MessageDefinitions, PrimitiveKind},
 };
+use framekit::h264::access_units;
 use prost::{
     Message,
     encoding::{DecodeContext, WireType, decode_key, encode_key, encode_varint, skip_field},
@@ -104,6 +105,32 @@ pub fn encode_compressed_video(
     CompressedVideo::stamped(timestamp_nanoseconds, frame_id, data, format).encode_to_vec()
 }
 
+/// Decoded message metadata with a view into the original encoded payload.
+pub struct VideoView<'message> {
+    pub timestamp: Option<prost_types::Timestamp>,
+    pub frame_id: String,
+    pub data: &'message [u8],
+    pub format: String,
+}
+
+/// One verified picture. Only messages missing a delimiter need replacement bytes.
+pub struct H264Picture {
+    pub is_keyframe: bool,
+    pub has_parameter_sets: bool,
+    pub reorder_depth: usize,
+    pub repaired_message: Option<Vec<u8>>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum VideoInspectionError {
+    #[error(transparent)]
+    Message(#[from] MessageError),
+    #[error("H.264 inspection requires 'h264', received {0:?}")]
+    Format(String),
+    #[error(transparent)]
+    Picture(#[from] access_units::AccessUnitError),
+}
+
 /// What a top-level CDR field contributes to a decoded `CompressedVideo`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FieldRole {
@@ -202,8 +229,36 @@ impl CompressedVideoCodec {
 
     /// Decode one message. Fields the schema does not declare are left empty.
     pub fn decode(&self, message: &[u8]) -> Result<CompressedVideo, MessageError> {
+        let view = self.decode_view(message)?;
+        Ok(CompressedVideo {
+            timestamp: view.timestamp,
+            frame_id: view.frame_id,
+            data: view.data.to_vec(),
+            format: view.format,
+        })
+    }
+
+    /// Read the video field without copying a potentially large access unit.
+    pub fn decode_view<'a>(&self, message: &'a [u8]) -> Result<VideoView<'a>, MessageError> {
         match &self.0 {
-            ChannelLayout::Protobuf => Ok(CompressedVideo::decode(message)?),
+            ChannelLayout::Protobuf => {
+                let mut metadata = CompressedVideo::default();
+                let mut data: &[u8] = &[];
+                visit_protobuf_fields(message, |field| {
+                    match field {
+                        // As in prost, the last occurrence of a singular bytes field wins.
+                        VideoField::Data(bytes) => data = bytes,
+                        VideoField::Other(encoded) => metadata.merge(encoded)?,
+                    }
+                    Ok(())
+                })?;
+                Ok(VideoView {
+                    timestamp: metadata.timestamp,
+                    frame_id: metadata.frame_id,
+                    format: metadata.format,
+                    data,
+                })
+            }
             ChannelLayout::Cdr { definitions, roles } => {
                 let (fields, _) = walk_cdr_video(definitions, roles, message, None)?;
                 let timestamp = fields
@@ -220,14 +275,39 @@ impl CompressedVideoCodec {
                         })
                     })
                     .transpose()?;
-                Ok(CompressedVideo {
+                Ok(VideoView {
                     timestamp,
                     frame_id: string_text(fields.frame_id)?,
-                    data: fields.data.to_vec(),
+                    data: fields.data,
                     format: string_text(fields.format)?,
                 })
             }
         }
+    }
+
+    /// Inspect the H.264 data field and repair a missing delimiter in the
+    /// encoded message. Never scan metadata or unknown fields for NAL units.
+    pub fn inspect_h264(&self, message: &[u8]) -> Result<H264Picture, VideoInspectionError> {
+        let video = self.decode_view(message)?;
+        if video.format != "h264" {
+            return Err(VideoInspectionError::Format(video.format));
+        }
+        let picture = access_units::inspect(video.data)?;
+        picture.validate_delimiters()?;
+        let prefix = picture.repair_prefix();
+        let repaired_message = if prefix.is_empty() {
+            None
+        } else {
+            let repaired_data = [prefix, video.data].concat();
+            Some(self.replace_data(message, &repaired_data)?)
+        };
+        Ok(H264Picture {
+            is_keyframe: picture.unit.is_keyframe,
+            has_parameter_sets: picture.unit.sequence_parameters.is_some()
+                && picture.unit.picture_parameters.is_some(),
+            reorder_depth: picture.coding.reorder_depth,
+            repaired_message,
+        })
     }
 
     /// Re-serialize one message with a new payload. Every other field keeps its
@@ -298,6 +378,40 @@ fn walk_cdr_video<'message>(
     Ok((video, writer.map(|(_, writer)| writer.into_bytes())))
 }
 
+enum VideoField<'a> {
+    Data(&'a [u8]),
+    Other(&'a [u8]),
+}
+
+// Use the same field boundaries for inspection and lossless payload replacement.
+fn visit_protobuf_fields<'a>(
+    mut message: &'a [u8],
+    mut visit: impl FnMut(VideoField<'a>) -> Result<(), MessageError>,
+) -> Result<(), MessageError> {
+    while !message.is_empty() {
+        let field = message;
+        let (number, wire_type) = decode_key(&mut message)?;
+        if number == PROTOBUF_DATA_FIELD_NUMBER {
+            if wire_type != WireType::LengthDelimited {
+                return Err(MessageError::ProtobufWire("data field is not bytes"));
+            }
+            let length = prost::decode_length_delimiter(&mut message)?;
+            let (data, rest) =
+                message
+                    .split_at_checked(length)
+                    .ok_or(MessageError::ProtobufWire(
+                        "data field extends past the end of the message",
+                    ))?;
+            visit(VideoField::Data(data))?;
+            message = rest;
+        } else {
+            skip_field(wire_type, number, &mut message, DecodeContext::default())?;
+            visit(VideoField::Other(&field[..field.len() - message.len()]))?;
+        }
+    }
+    Ok(())
+}
+
 fn replace_protobuf_data(message: &[u8], data: &[u8]) -> Result<Vec<u8>, MessageError> {
     let mut rewritten = Vec::with_capacity(message.len().saturating_add(data.len()));
     let write_data = |rewritten: &mut Vec<u8>| {
@@ -312,20 +426,17 @@ fn replace_protobuf_data(message: &[u8], data: &[u8]) -> Result<Vec<u8>, Message
         }
     };
     let mut data_written = false;
-    let mut rest = message;
-    while !rest.is_empty() {
-        let field = rest;
-        let (field_number, wire_type) = decode_key(&mut rest)?;
-        skip_field(wire_type, field_number, &mut rest, DecodeContext::default())?;
-        if field_number != PROTOBUF_DATA_FIELD_NUMBER {
-            rewritten.extend_from_slice(&field[..field.len() - rest.len()]);
-        } else if wire_type != WireType::LengthDelimited {
-            return Err(MessageError::ProtobufWire("data field is not bytes"));
-        } else if !data_written {
-            write_data(&mut rewritten);
-            data_written = true;
+    visit_protobuf_fields(message, |field| {
+        match field {
+            VideoField::Other(encoded) => rewritten.extend_from_slice(encoded),
+            VideoField::Data(_) if !data_written => {
+                write_data(&mut rewritten);
+                data_written = true;
+            }
+            VideoField::Data(_) => {}
         }
-    }
+        Ok(())
+    })?;
     if !data_written {
         write_data(&mut rewritten);
     }
@@ -417,6 +528,10 @@ mod tests {
             .unwrap();
         let unknown_fields = [0x28, 0x2a, 0x32, 0x01, b'x'];
         original.extend_from_slice(&unknown_fields);
+        // Repeated singular fields are legal. The last payload wins, and
+        // replacement must not leave a later field shadowing the new bytes.
+        original.extend_from_slice(&[0x1a, 1, b'z']);
+        assert_eq!(codec.decode_view(&original).unwrap().data, b"z");
         let replaced = codec.replace_data(&original, b"new").unwrap();
         assert!(replaced.ends_with(&unknown_fields));
         assert_eq!(codec.decode(&replaced).unwrap().data, b"new");
@@ -435,6 +550,10 @@ mod tests {
         let bytes = example_video()
             .encode_as(MessageEncoding::Protobuf)
             .unwrap();
+        // Field 3 claims three video bytes but only two are present.
+        let truncated_payload = [0x1a, 3, 0x11, 0x22];
+        assert!(codec.decode_view(&truncated_payload).is_err());
+        assert!(codec.replace_data(&truncated_payload, b"new").is_err());
         assert!(codec.decode(&bytes[..bytes.len() - 1]).is_err());
         assert!(
             codec

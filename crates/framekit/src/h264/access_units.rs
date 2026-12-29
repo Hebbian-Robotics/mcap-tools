@@ -20,6 +20,8 @@ pub enum AccessUnitError {
         "cannot insert an access-unit delimiter: message contains {0} pictures; exactly one is required"
     )]
     PictureCount(usize),
+    #[error("message contains {0} access units; exactly one is required")]
+    MultipleDelimiters(usize),
     #[error("expected one H.264 picture without B-frames per message")]
     UnsupportedRemux,
     #[error("H.264 stream is missing its SPS or PPS")]
@@ -127,12 +129,21 @@ pub struct InspectedPicture<'a> {
 }
 
 impl InspectedPicture<'_> {
-    /// Direct remuxing requires one access unit in presentation order.
-    pub fn validate_for_remux(&self) -> Result<(), AccessUnitError> {
+    /// An absent delimiter can be repaired, but a late or repeated one is ambiguous.
+    pub fn validate_delimiters(&self) -> Result<(), AccessUnitError> {
         if self.late_delimiter {
             return Err(AccessUnitError::LateDelimiter);
         }
-        if self.delimiter_count > 1 || self.coding.b_picture_count != 0 {
+        if self.delimiter_count > 1 {
+            return Err(AccessUnitError::MultipleDelimiters(self.delimiter_count));
+        }
+        Ok(())
+    }
+
+    /// Direct remuxing requires one access unit in presentation order.
+    pub fn validate_for_remux(&self) -> Result<(), AccessUnitError> {
+        self.validate_delimiters()?;
+        if self.coding.b_picture_count != 0 {
             return Err(AccessUnitError::UnsupportedRemux);
         }
         Ok(())
@@ -216,7 +227,7 @@ mod tests {
         ));
         assert!(matches!(
             inspect(&duplicate)?.validate_for_remux(),
-            Err(AccessUnitError::UnsupportedRemux)
+            Err(AccessUnitError::MultipleDelimiters(2))
         ));
         Ok(())
     }

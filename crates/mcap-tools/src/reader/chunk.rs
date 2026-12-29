@@ -1,6 +1,6 @@
 use super::{ReadError, Result};
 use mcap::records::ChunkHeader;
-use std::io::Read;
+use std::{borrow::Cow, io::Read};
 
 // Check each frame's declared window and total size before decoding.
 fn validate_zstd_frames(mut data: &[u8], size: u64, limit: usize) -> Result<()> {
@@ -34,18 +34,29 @@ fn validate_zstd_frames(mut data: &[u8], size: u64, limit: usize) -> Result<()> 
     Ok(())
 }
 
-pub(super) fn unpack(
+pub(super) fn unpack<'a>(
     header: &ChunkHeader,
-    data: &[u8],
+    data: Cow<'a, [u8]>,
     limit: usize,
-    output: &mut Vec<u8>,
-) -> Result<()> {
+    output: &'a mut Vec<u8>,
+) -> Result<&'a [u8]> {
     let size = header.uncompressed_size;
     if size > limit as u64 {
         return Err(ReadError::BufferLimit(
             "MCAP chunk exceeds the chunk byte limit",
         ));
     }
+    if header.compression.is_empty() {
+        let records = match data {
+            Cow::Borrowed(records) => records,
+            Cow::Owned(records) => {
+                *output = records;
+                output
+            }
+        };
+        return checked_records(header, records);
+    }
+    let data = data.as_ref();
     output.clear();
     match header.compression.as_str() {
         "zstd" => {
@@ -91,10 +102,13 @@ pub(super) fn unpack(
             }
             decoder.finish().1?;
         }
-        "" => output.extend_from_slice(data),
         _ => return Err(ReadError::Invalid("unsupported MCAP chunk compression")),
     }
-    if output.len() as u64 != size {
+    checked_records(header, output)
+}
+
+fn checked_records<'a>(header: &ChunkHeader, output: &'a [u8]) -> Result<&'a [u8]> {
+    if output.len() as u64 != header.uncompressed_size {
         return Err(ReadError::Invalid(
             "MCAP chunk size does not match its records",
         ));
@@ -102,5 +116,5 @@ pub(super) fn unpack(
     if header.uncompressed_crc != 0 && crc32fast::hash(output) != header.uncompressed_crc {
         return Err(ReadError::Invalid("MCAP chunk CRC mismatch"));
     }
-    Ok(())
+    Ok(output)
 }

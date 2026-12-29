@@ -57,11 +57,11 @@ fn empty_payloads_consume_buffer_space_and_failure_is_terminal() -> Result<()> {
 }
 
 #[test]
-fn drained_entries_release_space_and_exhaustion_is_terminal() -> Result<()> {
+fn equal_times_drain_in_file_order_and_exhaustion_is_terminal() -> Result<()> {
     let (recording, channel) = recording_with_chunks(
         &[
             &[(1, &[7; 700]), (1, &[8; 700])],
-            &[(3, &[9; 700]), (2, &[10; 700])],
+            &[(3, &[9; 700]), (1, &[10; 700])],
         ],
         2048,
     )?;
@@ -74,6 +74,22 @@ fn drained_entries_release_space_and_exhaustion_is_terminal() -> Result<()> {
     }
     assert!(reader.next_message()?.is_none());
     assert!(reader.next_message()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn stale_chunk_times_cannot_return_out_of_order_messages() -> Result<()> {
+    let (mut recording, channel) =
+        recording_with_chunks(&[&[(10, b"first")], &[(5, b"second")]], 2048)?;
+    let index = &mut recording.summary.chunk_indexes[1];
+    index.message_start_time = 20;
+    index.message_end_time = 20;
+    let mut reader = recording.channel(channel, 0..=20)?;
+    assert_eq!(
+        reader.next_message()?.map(|(header, _)| header.log_time),
+        Some(10)
+    );
+    assert!(matches!(reader.next_message(), Err(ReadError::Invalid(_))));
     Ok(())
 }
 

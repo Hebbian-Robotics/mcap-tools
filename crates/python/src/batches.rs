@@ -5,6 +5,7 @@ use hebbian_mcap::reader::{
 use pyo3::{
     exceptions::{PyBufferError, PyValueError},
     prelude::*,
+    pybacked::PyBackedBytes,
     types::PyBytes,
 };
 use std::{io::ErrorKind, path::PathBuf};
@@ -15,14 +16,29 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 #[pyclass(module = "hebbian_mcap")]
-struct BatchReader(batches::BatchReader);
+struct BatchReader {
+    reader: batches::BatchReader<PythonBytes>,
+    /// Whether iteration validates schema and channel records in selected chunks.
+    #[pyo3(get)]
+    validates_definitions: bool,
+}
+
+struct PythonBytes;
+
+impl batches::PayloadStorage for PythonBytes {
+    type Bytes = PyBackedBytes;
+
+    fn with_copier<T>(visit: impl FnOnce(&dyn Fn(&[u8]) -> Self::Bytes) -> T) -> T {
+        Python::attach(|python| visit(&|data| PyBytes::new(python, data).into()))
+    }
+}
 
 type Batch<'py> = (
     u16,
     String,
     Bound<'py, PyBytes>,
     Bound<'py, PyBytes>,
-    Vec<Bound<'py, PyBytes>>,
+    Vec<PyBackedBytes>,
 );
 
 #[pymethods]
@@ -32,7 +48,7 @@ impl BatchReader {
     }
 
     fn __next__<'py>(&mut self, python: Python<'py>) -> PyResult<Option<Batch<'py>>> {
-        let result = python.detach(|| self.0.next_batch());
+        let result = python.detach(|| self.reader.next_batch());
         let Some(batch) = result.map_err(|error| match error {
             ReadError::BufferLimit(_) => PyBufferError::new_err(error.to_string()),
             ReadError::Io(cause) if cause.kind() != ErrorKind::UnexpectedEof => cause.into(),
@@ -46,11 +62,7 @@ impl BatchReader {
             batch.topic,
             crate::timestamps(python, &batch.log_times)?,
             crate::timestamps(python, &batch.publish_times)?,
-            batch
-                .payloads
-                .into_iter()
-                .map(|data| PyBytes::new(python, &data))
-                .collect(),
+            batch.payloads,
         )))
     }
 }
@@ -73,12 +85,9 @@ fn open_batches(
     maximum_chunk_bytes: usize,
 ) -> PyResult<Option<BatchReader>> {
     python.detach(move || {
-        let recording = match Recording::open(path, maximum_chunk_bytes) {
-            Ok(recording) => recording,
-            Err(ReadError::Io(cause)) if cause.kind() != ErrorKind::UnexpectedEof => {
-                return Err(cause.into());
-            }
-            Err(_) => return Ok(None),
+        let Some(recording) = crate::optional_index(Recording::open(path, maximum_chunk_bytes))?
+        else {
+            return Ok(None);
         };
         let options = BatchOptions {
             topics: topics.map(|names| names.into_iter().collect()),
@@ -89,6 +98,11 @@ fn open_batches(
             max_bytes,
             validate_crcs,
         };
-        Ok(recording.batches(options).map(BatchReader))
+        Ok(recording
+            .batches_with::<PythonBytes>(options)
+            .map(|reader| BatchReader {
+                reader,
+                validates_definitions: validate_crcs,
+            }))
     })
 }
