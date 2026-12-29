@@ -42,8 +42,8 @@ platform coverage.
 Review Rust candidates with `cargo upgrade --dry-run --incompatible --pinned`.
 Use `cargo update` and `uv lock --upgrade` to refresh resolutions, then validate
 and review lockfile changes. Python resolution retains a three-day release-age
-guard. Video dependency lower bounds track the versions tested on the
-minimum supported Python release.
+guard. Check `uv.lock` for the versions CI tests and `pyproject.toml` for
+the minimum versions allowed by the video extra.
 
 Keep unwinding enabled for the PyO3 boundary. Linker and sccache settings stay
 machine-local so portable wheel builds do not require a particular linker.
