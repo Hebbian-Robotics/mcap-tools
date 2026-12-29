@@ -59,7 +59,8 @@ For long clips, use `readVideoWindow` from
 topics, an inclusive start and an exclusive end in nanoseconds, and returns
 the topic, log time and protobuf bytes of each message. Give each segment
 a unique ID, a topic, its first and last frame times (both inclusive) and
-its dimensions. Request all cameras for the same interval together so the
+its dimensions. If the last image stays visible after capture, set
+`displayUntilNanoseconds` to its exclusive display end. Request all cameras for the same interval together so the
 reader can share chunk decompression. If the initial two seconds of lookback
 contain no usable keyframe, the search extends back toward the segment start.
 Each segment has a 64 MiB limit on messages before the requested start. A

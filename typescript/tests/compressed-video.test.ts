@@ -274,3 +274,40 @@ test("seeking restores the preceding independent frame for each camera without i
   expect((await inspectMp4(right.bytes)).timestamps).toEqual([0, 2]);
   expect(result.get("damaged")).toBeInstanceOf(Error);
 });
+
+test("a held image remains seekable until its display end across windows", async () => {
+  const [image] = capturedVideoMessages();
+  if (!image) throw Error("Missing fixture frame");
+  const second = 1_000_000_000n;
+  const messages: VideoMessages = async function* (_topics, start, end) {
+    if (start <= 0n && end > 0n)
+      yield { topic: "still", logTime: 0n, data: image.data };
+  };
+  const track = {
+    topic: "still",
+    id: "still",
+    startNanoseconds: 0n,
+    endNanoseconds: 0n,
+    displayUntilNanoseconds: 7n * second,
+    width: 16,
+    height: 8,
+  };
+  for (const [start, expectedDuration] of [
+    [0n, 5],
+    [5n, 7],
+  ] as const) {
+    const windows = await readVideoWindow(
+      messages,
+      [track],
+      start * second,
+      (start + 5n) * second,
+    );
+    const video = windows.get("still");
+    if (!video || video instanceof Error) throw Error("Missing still");
+    using input = new Input({
+      source: new BufferSource(video.bytes),
+      formats: ALL_FORMATS,
+    });
+    expect(await input.computeDuration()).toBeCloseTo(expectedDuration, 5);
+  }
+});

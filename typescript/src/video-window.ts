@@ -162,11 +162,14 @@ export async function readVideoWindow(
         throw new Error(
           "No independently decodable video frame at the requested time",
         );
+      let displayEnd = segment.displayUntilNanoseconds;
+      if ((displayEnd ?? segment.endNanoseconds) >= endingBefore)
+        displayEnd = endingBefore;
       const bytes = await remuxToMp4(
         packets.slice(first),
         segment.width,
         segment.height,
-        segment.endNanoseconds >= endingBefore ? endingBefore : undefined,
+        displayEnd,
       );
       windows.set(segment.id, {
         startNanoseconds: keyframe.logTimeNanoseconds,
