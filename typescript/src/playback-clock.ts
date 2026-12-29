@@ -7,11 +7,12 @@ export interface SyncedClip {
   // Unix seconds of the clip's first frame.
   readonly startTime: number;
   readonly durationSeconds: number;
+  /** Extra media before the visible start, used to decode from a keyframe. */
+  readonly prerollSeconds?: number;
   /** Failed clips do not hold the recording clock. */
   readonly failed: boolean;
   // Shown while the clock is outside the clip.
   setIdle(idle: boolean): void;
-  cacheLocally(): Promise<void>;
 }
 
 // Beyond this drift a playing clip seeks; below it, small rate changes would
@@ -51,10 +52,20 @@ export class RecordingClock {
   constructor(
     readonly startTime: number,
     readonly endTime: number,
-    private readonly clips: readonly SyncedClip[],
+    private clips: readonly SyncedClip[],
   ) {
     this.currentTime = startTime;
     this.frame = requestAnimationFrame((now) => this.advance(now));
+  }
+
+  /** Replace the buffered clips without resetting the clock or playback rate. */
+  setClips(clips: readonly SyncedClip[]): void {
+    if (this.frame === null) return;
+    for (const removed of this.clips) {
+      if (!clips.includes(removed) && !removed.video.paused)
+        removed.video.pause();
+    }
+    this.clips = clips;
   }
 
   onChange(listener: ClockListener): () => void {
@@ -157,7 +168,9 @@ export class RecordingClock {
 
   private syncClips(mode: PlaybackMode): void {
     for (const clip of this.clips) {
-      const offset = this.clipOffset(clip);
+      const clipOffset = this.clipOffset(clip);
+      const offset =
+        clipOffset === null ? null : clipOffset + (clip.prerollSeconds ?? 0);
       const { video } = clip;
       clip.setIdle(offset === null);
       if (this.frame === null) return;
@@ -165,22 +178,23 @@ export class RecordingClock {
         if (!video.paused) video.pause();
         continue;
       }
-      if (mode === "skimming") {
-        if (!video.paused) video.pause();
-        if (
-          !video.seeking &&
-          Math.abs(video.currentTime - offset) > PAUSED_DRIFT_TOLERANCE_SECONDS
-        )
-          video.currentTime = offset;
-        continue;
-      }
       // Faster playback drifts further between frames before it shows.
       const tolerance =
         mode === "playing"
           ? PLAYING_DRIFT_TOLERANCE_SECONDS * Math.max(1, this.playbackRate)
           : PAUSED_DRIFT_TOLERANCE_SECONDS;
-      if (!video.seeking && Math.abs(video.currentTime - offset) > tolerance)
+      // A short keyframe prefix can fit inside the normal drift tolerance.
+      // It still belongs to the previous window and must never be replayed.
+      if (
+        !video.seeking &&
+        (video.currentTime < (clip.prerollSeconds ?? 0) ||
+          Math.abs(video.currentTime - offset) > tolerance)
+      )
         video.currentTime = offset;
+      if (mode === "skimming") {
+        if (!video.paused) video.pause();
+        continue;
+      }
       if (video.playbackRate !== this.playbackRate)
         video.playbackRate = this.playbackRate;
       // A play request can start a deferred load. Ready clips still hold

@@ -21,6 +21,7 @@
   "exports": {
     "./http-range-readable": "./typescript/src/http-range-readable.ts",
     "./compressed-video": "./typescript/src/compressed-video.ts",
+    "./video-window": "./typescript/src/video-window.ts",
     "./playback-clock": "./typescript/src/playback-clock.ts"
   },
   "scripts": {
