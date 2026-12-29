@@ -4,14 +4,15 @@
 
 export interface SyncedClip {
   readonly video: HTMLVideoElement;
-  // Unix seconds of the clip's first frame.
+  /** Visible start in Unix seconds, excluding any decoder preroll. */
   readonly startTime: number;
+  /** Duration of the visible interval. */
   readonly durationSeconds: number;
   /** Extra media before the visible start, used to decode from a keyframe. */
   readonly prerollSeconds?: number;
   /** Failed clips do not hold the recording clock. */
   readonly failed: boolean;
-  // Shown while the clock is outside the clip.
+  /** Called with true when the clock is outside the visible interval. */
   setIdle(idle: boolean): void;
 }
 
@@ -22,8 +23,7 @@ const PAUSED_DRIFT_TOLERANCE_SECONDS = 0.02;
 const HAVE_FUTURE_DATA = 3;
 // Above this rate browsers cannot decode every frame of every clip, so clips
 // stop playing and skim instead: each jumps to the clock whenever its last
-// jump has finished, and the clock never waits for them. The recorder's
-// keyframe a second keeps those jumps cheap.
+// jump has finished, and the clock never waits for them.
 export const MAXIMUM_CONTINUOUS_PLAYBACK_RATE = 4;
 
 function clipIsLoading(clip: SyncedClip): boolean {

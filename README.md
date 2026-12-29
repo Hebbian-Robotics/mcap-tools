@@ -42,32 +42,41 @@ flush rules and lifecycle.
 ## Read and verify indexed recordings
 
 ```python
-from hebbian_mcap import open_batches, verify_integrity
+from hebbian_mcap import open_batches
 
-verify_integrity("recording.mcap")
-batches = open_batches("recording.mcap", topics=["/state"])
-if batches is not None:
+batches = open_batches("recording.mcap", topics=["/state"], validate_crcs=True)
+if batches is None:
+    print("Use a sequential reader for this recording.")
+else:
     for channel_id, topic, log_times, publish_times, payloads in batches:
         print(topic, channel_id, memoryview(log_times).cast("Q").tolist(), len(payloads))
 ```
 
-The [batch reader](docs/behavior.md#read-indexed-batches) filters by topic,
-channel ID and time. Set `validate_crcs=True` to check chunk CRCs and
-parse embedded schema and channel definitions in the same pass. The
-reader returns `None` when a recording needs a sequential reader or
-exceeds the configured read limit. For those recordings, use the
-[Python MCAP reader](https://mcap.dev/docs/python/mcap-apidoc/mcap.reader).
-The [integrity scan](docs/behavior.md#verify-indexed-chunks) checks indexed
-messages and stored chunk CRCs without building Python message objects.
+The [batch reader](https://github.com/Hebbian-Robotics/mcap-tools/blob/main/docs/behavior.md#read-indexed-batches) filters by topic,
+channel ID and time. With `validate_crcs=True` it checks stored chunk CRCs
+and parses embedded schema and channel definitions in the selected chunks.
+If the index is unusable or a read exceeds the configured limit, opening
+returns `None`. Install the separate [Python MCAP reader](https://mcap.dev/docs/python/mcap-apidoc/mcap.reader)
+with `uv add mcap` for sequential reads.
 
-For timing queries, call [`open_timestamp_index(path)`](docs/behavior.md#read-indexed-timestamps)
+To check all indexed chunks without collecting messages, run a separate
+[integrity scan](https://github.com/Hebbian-Robotics/mcap-tools/blob/main/docs/behavior.md#verify-indexed-chunks). It raises
+`NotImplementedError` for recordings without a usable chunk index.
+
+```python
+from hebbian_mcap import verify_integrity
+
+verify_integrity("recording.mcap")
+```
+
+For timing queries, call [`open_timestamp_index(path)`](https://github.com/Hebbian-Robotics/mcap-tools/blob/main/docs/behavior.md#read-indexed-timestamps)
 once per recording. Use `index.log_times(channel_id)` to get sorted nanoseconds
 without decompressing chunks. If either call returns `None`, read the messages
 instead.
 
 ## Read numeric ROS 2 data
 
-Use [decode_telemetry](docs/behavior.md#decode-imu-and-odometry-payloads)
+Use [decode_telemetry](https://github.com/Hebbian-Robotics/mcap-tools/blob/main/docs/behavior.md#decode-imu-and-odometry-payloads)
 for standard `Imu` and `Odometry` CDR payloads. Each numeric field has a
 name, a fixed width and a buffer of doubles. Pass `numeric_fields` to
 select just the paths you need. Set `include_child_frame_id=True`
@@ -75,7 +84,7 @@ to also get the Odometry child frame strings as Arrow-compatible buffers.
 
 For `JointState`, use `read_joint_state_channel`.
 Pass an MCAP channel ID and an optional log-time window. Read the
-[position, velocity and effort buffers](docs/behavior.md#read-numeric-jointstate-data)
+[position, velocity and effort buffers](https://github.com/Hebbian-Robotics/mcap-tools/blob/main/docs/behavior.md#read-numeric-jointstate-data)
 using Python's `memoryview`, NumPy or Arrow. The base package requires
 neither NumPy nor Arrow.
 
@@ -127,7 +136,7 @@ timing and limits.
 
 Only the video extra installs PyAV, NumPy and message decoders. The base Python
 writer and Rust crate do not need video codecs. `hebbian_mcap.h264` provides
-Annex B inspection and delimiter repair through [Framekit](crates/framekit/README.md),
+Annex B inspection and delimiter repair through [Framekit](https://github.com/Hebbian-Robotics/mcap-tools/blob/main/crates/framekit/README.md),
 a standalone Rust crate in this workspace.
 
 Select a camera segment by passing `start_ns` and
@@ -144,10 +153,10 @@ the first frame and export each resolution separately.
 - [LiveKit Cameras](https://github.com/Hebbian-Robotics/livekit-cameras): browser/native camera streaming and H.264 recording primitives.
 
 Rust/Python code uses [Apache-2.0](https://github.com/Hebbian-Robotics/mcap-tools/blob/main/LICENSE), with MIT exceptions described in
-[NOTICE](https://github.com/Hebbian-Robotics/mcap-tools/blob/main/NOTICE). Browser utilities use [MIT](LICENSE-MIT).
+[NOTICE](https://github.com/Hebbian-Robotics/mcap-tools/blob/main/NOTICE). Browser utilities use [MIT](https://github.com/Hebbian-Robotics/mcap-tools/blob/main/LICENSE-MIT).
 
 ## Browser playback
 
-The [TypeScript library](typescript/README.md) provides HTTP byte-range reading
+The [TypeScript library](https://github.com/Hebbian-Robotics/mcap-tools/blob/main/typescript/README.md) provides HTTP byte-range reading
 for MCAP, H.264 remuxing to MP4 and a shared playback clock for multiple cameras.
 It is independent of the Rust/Python writer and any robot application.

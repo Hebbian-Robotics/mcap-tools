@@ -3,10 +3,11 @@
 Small TypeScript modules for browser applications reading recorded robot data.
 No React, RUA, LiveKit or native extension is required.
 
-Install from a pinned Git revision (the npm registry is not used):
+Install the browser package from a pinned Git revision. The example imports
+the MCAP reader directly, so include `@mcap/core` in your dependencies.
 
 ```sh
-pnpm add '@hebbian/mcap-tools@github:Hebbian-Robotics/mcap-tools#<commit>'
+pnpm add '@hebbian/mcap-tools@github:Hebbian-Robotics/mcap-tools#<commit>' '@mcap/core@^2.4.0'
 ```
 
 The package exports TypeScript source for bundlers that support it, such as
@@ -60,15 +61,20 @@ topics, an inclusive start and an exclusive end in nanoseconds, and returns
 the topic, log time and protobuf bytes of each message. Give each segment
 a unique ID, a topic, its first and last frame times (both inclusive) and
 its dimensions. If the last image stays visible after capture, set
-`displayUntilNanoseconds` to its exclusive display end. Request all cameras for the
-same interval together so the reader can share chunk decompression. If the initial two seconds of lookback
-contain no usable keyframe, the search extends back toward the segment start.
+`displayUntilNanoseconds` to its exclusive display end. Request all cameras
+for the same interval together so the reader can share chunk decompression.
+If the previous two seconds contain no usable keyframe, the search extends
+back toward the segment start.
 Each segment has a 64 MiB limit on messages before the requested start. A
 segment that exceeds this limit returns an error.
 
-Each successful result includes an MP4 and its first frame time. Set
-`SyncedClip.prerollSeconds` to the difference between the visible start and
-the first frame time in seconds. A bad segment returns an error for its ID.
+Each successful result includes an MP4 and its first frame time. For a
+`SyncedClip`, set `startTime` to the visible start in Unix seconds and
+`durationSeconds` to the visible duration. For example, if a five-second
+window starts one second after the MP4's first frame, set `prerollSeconds`
+to 1 and `durationSeconds` to 5.
+
+A bad segment returns an error for its ID.
 A source read failure rejects the whole window. Abort obsolete reads on seek.
 The supplied signal is checked between messages and segments. Pass the
 iterator's fourth argument, the signal, as `readOptions` to stop scheduling
