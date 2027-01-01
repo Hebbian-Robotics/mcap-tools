@@ -65,11 +65,8 @@ Log times ascend within each channel. Ties follow file order. Channels with
 the same topic stay separate. The reader sorts selected messages within
 each chunk and merges overlapping chunks by their next log time.
 
-Each payload is copied directly from the chunk into immutable Python
-`bytes` and stays valid after the reader advances or closes. The reader
-borrows uncompressed chunk data from the record buffer. It releases the
-GIL for file reads and decompression and holds it while placing a chunk's
-selected messages into Python bytes.
+Payloads are immutable Python `bytes` and remain valid after the reader
+advances or closes.
 
 Topic and channel selections intersect. Omit a filter to include everything,
 or pass an empty list to select nothing. Time bounds select log times in
@@ -219,8 +216,14 @@ for index in range(len(channel)):
 
 Use `hebbian_mcap.h264.PictureCodingScanner.update(access_unit)` once per
 complete Annex B access unit, in decode order. Call `result()` at any time
-for a snapshot of picture count, B-picture count, longest B-picture run and
-trailing B-picture count. Start a new scanner for each independent stream.
+for the picture count, B-picture count, longest B-picture run and trailing
+B-picture count. Start a new scanner for each independent stream.
+
+Save `state = scanner.snapshot()` and resume with
+`PictureCodingScanner.from_snapshot(state)`. The snapshot preserves the run
+before the current picture in case a later slice changes its classification.
+Constructing a scanner from four counters raises `ValueError` when those
+counters leave the preceding run ambiguous.
 
 The Rust scanner retains counters only. It groups slices by
 `first_mb_in_slice == 0` and counts a picture as B if any slice is B.
@@ -238,13 +241,9 @@ coding scan. Neither operation re-encodes video.
 
 The exporter reads Foxglove video/image and ROS 2 camera messages encoded as JSON,
 protobuf or CDR. Choose an exact topic when the file declares multiple cameras.
-For the two bundled `CompressedVideo` schemas, it uses `CompressedVideoCodec`.
-Rust orders messages, reads JSON byte arrays and base64 payloads, validates
-frame layouts, removes row padding and prepares H.264 packets. PyO3 releases
-the GIL during batch preparation and reacquires it for dynamic protobuf and
-ROS 2 decoders. PyAV handles codec and MP4 operations. Rust closes the muxer
-before publishing the staged video with a hard link. Publication fails if a
-destination already exists, including a dangling symlink.
+Export removes row padding and accepts JSON byte arrays and base64 payloads.
+The exporter closes the staged video before publishing it. Publication fails
+if a destination already exists, including a dangling symlink.
 
 | Input | Output behavior |
 | --- | --- |
@@ -258,7 +257,7 @@ inside overlapping chunks before decoding or counting frames. No implicit
 keyframe preroll is added. The first selected H.264 frame must carry an IDR
 and SPS/PPS. A range with no frames or just one frame cannot be exported.
 
-The Rust clock rounds timestamps relative to the first capture to the nearest
+The exporter rounds timestamps relative to the first capture to the nearest
 microsecond. Each frame ends at the next rounded timestamp, so rounding errors
 do not accumulate. The final frame repeats the preceding nanosecond interval.
 The exporter rejects non-increasing timestamps and gaps that round to zero
