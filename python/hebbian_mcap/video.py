@@ -35,8 +35,7 @@ from ._native import (
 )
 
 PASSTHROUGH_VIDEO_SCHEMA_NAMES = frozenset(VIDEO_SCHEMAS)
-# Fits one maximum frame as base64 JSON (4/3 of its bytes) plus the writer's
-# default 1 MiB chunk target of neighboring messages.
+# Allow for base64 expansion and neighboring messages in the same chunk.
 DEFAULT_MAXIMUM_CHUNK_BYTES = MAXIMUM_FRAME_BYTES * 3 // 2
 NANOSECONDS_PER_SECOND = 1_000_000_000
 NANOSECONDS_PER_VIDEO_TICK = NANOSECONDS_PER_SECOND // VIDEO_TICKS_PER_SECOND
@@ -101,8 +100,6 @@ def _decoder(identity: _Schema) -> Callable[[bytes], Any]:
 
 
 class _PyAV:
-    """Codec and container calls for the Rust export loop."""
-
     def __init__(self, path: Path, schema: _Schema | None) -> None:
         self.decoder = _decoder(schema) if schema is not None else None
         self.output = av.open(
@@ -246,17 +243,10 @@ def export_mcap_camera(
     start_ns: int = 0,
     end_ns: int = 2**64,
 ) -> PreparedMcapVideo:
-    """Export a selected camera without modifying source or existing destination.
+    """Write one camera to a new MP4 for MCAP log times in [start_ns, end_ns).
 
-    Select MCAP log times in [start_ns, end_ns). The first selected H.264 frame
-    must be a configured keyframe. No frames outside the window are included.
-    PTS are MCAP log times relative to the first selected frame, rounded to the
-    nearest microsecond. The last frame repeats the preceding positive interval.
-    Requires at least two frames with distinct rounded times and gaps no larger
-    than 2,147.483647 seconds. H.264 without B-frames is remuxed with lossless AUD
-    repair. JPEG/PNG and supported 8-bit raw images are encoded as lossless RGB
-    H.264. The returned :class:`PreparedMcapVideo` reports the selected topic and
-    original first log timestamp.
+    Select at least two frames. H.264 must start on a configured keyframe.
+    The first capture anchors the timeline and the last frame repeats the previous interval.
     """
     if type(start_ns) is not int or type(end_ns) is not int or not 0 <= start_ns < end_ns <= 2**64:
         raise ValueError("expected a nonempty log-time window within unsigned 64-bit nanoseconds")

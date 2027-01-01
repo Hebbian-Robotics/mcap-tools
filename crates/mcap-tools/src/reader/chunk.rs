@@ -2,7 +2,6 @@ use super::{ReadError, Result};
 use mcap::records::ChunkHeader;
 use std::{borrow::Cow, io::Read};
 
-// Check each frame's declared window and total size before decoding.
 fn validate_zstd_frames(mut data: &[u8], size: u64, limit: usize) -> Result<()> {
     use zstd::zstd_safe::{
         CONTENTSIZE_UNKNOWN, FrameHeaderStatus, find_frame_compressed_size, get_frame_header,

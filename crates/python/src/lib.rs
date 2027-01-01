@@ -18,8 +18,8 @@ use pyo3::{
 };
 use std::{io::ErrorKind, str::FromStr};
 
-// Unsupported layouts and damaged indexes need a streaming reader. Real I/O
-// errors must still reach the caller.
+const INDEXED_READ_LIMIT_BYTES: usize = 256 << 20;
+
 fn optional_index<T>(result: Result<T, ReadError>) -> PyResult<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),

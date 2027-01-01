@@ -1,4 +1,3 @@
-//! Writer ownership, file publication, and caller-owned Python streams.
 use hebbian_mcap::{GroupedWriter, WriterOptions, mcap};
 use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
@@ -16,19 +15,12 @@ use std::{
 };
 use tempfile::TempPath;
 
-enum Output {
-    Stream(Py<PyAny>),
-    File(BufWriter<File>),
-}
+struct PythonStream(Py<PyAny>);
 
-impl Write for Output {
+impl Write for PythonStream {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let stream = match self {
-            Self::File(file) => return file.write(data),
-            Self::Stream(stream) => stream,
-        };
         let written = Python::attach(|python| {
-            stream
+            self.0
                 .call_method1(python, "write", (PyBytes::new(python, data),))?
                 .extract::<usize>(python)
         })
@@ -43,13 +35,8 @@ impl Write for Output {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::File(file) => file.flush(),
-            Self::Stream(stream) => {
-                Python::attach(|python| stream.call_method0(python, "flush").map(|_| ()))
-                    .map_err(io::Error::from)
-            }
-        }
+        Python::attach(|python| self.0.call_method0(python, "flush").map(|_| ()))
+            .map_err(io::Error::from)
     }
 }
 
@@ -69,7 +56,7 @@ fn python_error(error: mcap::McapError) -> PyErr {
     }
 }
 
-type Archive = GroupedWriter<mcap::write::NoSeek<Output>>;
+type Archive<Sink> = GroupedWriter<mcap::write::NoSeek<Sink>>;
 
 struct StagedPath {
     temporary: TempPath,
@@ -77,7 +64,7 @@ struct StagedPath {
 }
 
 impl StagedPath {
-    fn create(path: PathBuf) -> io::Result<(Output, Self)> {
+    fn create(path: PathBuf) -> io::Result<(BufWriter<File>, Self)> {
         let destination = std::path::absolute(path)?;
         let parent = destination.parent().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "output must name a file")
@@ -88,7 +75,7 @@ impl StagedPath {
             .tempfile_in(parent)?
             .into_parts();
         Ok((
-            Output::File(BufWriter::new(file)),
+            BufWriter::new(file),
             Self {
                 temporary,
                 destination,
@@ -112,33 +99,46 @@ impl StagedPath {
     }
 }
 
-// Field order closes the file before TempPath cleanup on abort or drop.
-struct ActiveWriter {
-    archive: Archive,
-    staged: Option<StagedPath>,
+enum ActiveWriter {
+    Stream(Archive<PythonStream>),
+    StagedFile {
+        // Close the file before removing its temporary path on abort or drop.
+        archive: Archive<BufWriter<File>>,
+        path: StagedPath,
+    },
+}
+
+macro_rules! write_archive {
+    ($active:expr, $python:expr, $method:ident($($argument:expr),* $(,)?)) => {
+        match $active {
+            ActiveWriter::Stream(archive) => archive.$method($($argument),*),
+            ActiveWriter::StagedFile { archive, .. } => {
+                $python.detach(|| archive.$method($($argument),*))
+            }
+        }
+        .map_err(python_error)
+    };
 }
 
 impl ActiveWriter {
-    fn write<T: Send>(
-        &mut self,
-        python: Python<'_>,
-        write: impl FnOnce(&mut Archive) -> mcap::McapResult<T> + Send,
-    ) -> PyResult<T> {
-        let result = if self.staged.is_some() {
-            let archive = &mut self.archive;
-            python.detach(|| write(archive))
-        } else {
-            write(&mut self.archive)
-        };
-        result.map_err(python_error)
+    fn is_failed(&self) -> bool {
+        match self {
+            Self::Stream(archive) => archive.is_failed(),
+            Self::StagedFile { archive, .. } => archive.is_failed(),
+        }
     }
 
-    fn finish(mut self) -> PyResult<()> {
-        self.archive.finish().map_err(python_error)?;
-        if let Some(path) = self.staged {
-            path.publish()?;
+    fn finish(self) -> PyResult<()> {
+        match self {
+            Self::Stream(mut archive) => archive.finish().map_err(python_error),
+            Self::StagedFile { mut archive, path } => {
+                let result = archive.finish();
+                drop(archive);
+                result.map_err(python_error)?;
+                path.publish()?;
+                Ok(())
+            }
         }
-        Ok(())
     }
 }
 
@@ -186,21 +186,10 @@ impl NativeWriter {
             return Err(state.inactive(operation));
         };
         let result = run(active);
-        // Only the archive knows whether the failure occurred before writing.
-        // Keep a usable writer on validation errors and discard failed staging files.
-        if active.archive.is_failed() {
+        if active.is_failed() {
             *state = State::Failed;
         }
         result
-    }
-
-    fn write<T: Send>(
-        &self,
-        python: Python<'_>,
-        operation: &str,
-        write: impl FnOnce(&mut Archive) -> mcap::McapResult<T> + Send,
-    ) -> PyResult<T> {
-        self.with_active(operation, |active| active.write(python, write))
     }
 }
 
@@ -230,16 +219,19 @@ impl NativeWriter {
             library,
             ..WriterOptions::default()
         };
-        let (sink, staged) = if output.is_instance_of::<PyString>() {
-            let (file, staged) = StagedPath::create(output.extract()?)?;
-            (file, Some(staged))
+        let active = if output.is_instance_of::<PyString>() {
+            let (file, path) = StagedPath::create(output.extract()?)?;
+            let archive = GroupedWriter::new(mcap::write::NoSeek::new(file), options)
+                .map_err(python_error)?;
+            ActiveWriter::StagedFile { archive, path }
         } else {
-            (Output::Stream(output.clone().unbind()), None)
+            let stream = PythonStream(output.clone().unbind());
+            let archive = GroupedWriter::new(mcap::write::NoSeek::new(stream), options)
+                .map_err(python_error)?;
+            ActiveWriter::Stream(archive)
         };
-        let archive =
-            GroupedWriter::new(mcap::write::NoSeek::new(sink), options).map_err(python_error)?;
         Ok(Self {
-            state: Mutex::new(State::Active(ActiveWriter { archive, staged })),
+            state: Mutex::new(State::Active(active)),
         })
     }
 
@@ -250,8 +242,8 @@ impl NativeWriter {
         encoding: &str,
         data: &[u8],
     ) -> PyResult<u16> {
-        self.write(python, "register a schema", |archive| {
-            archive.add_schema(name, encoding, data)
+        self.with_active("register a schema", |active| {
+            write_archive!(active, python, add_schema(name, encoding, data))
         })
     }
 
@@ -265,13 +257,12 @@ impl NativeWriter {
         group: &str,
         metadata: Option<BTreeMap<String, String>>,
     ) -> PyResult<u16> {
-        self.write(python, "register a channel", |archive| {
-            archive.add_channel(
-                schema_id,
-                topic,
-                message_encoding,
-                &metadata.unwrap_or_default(),
-                group,
+        self.with_active("register a channel", |active| {
+            let metadata = metadata.unwrap_or_default();
+            write_archive!(
+                active,
+                python,
+                add_channel(schema_id, topic, message_encoding, &metadata, group)
             )
         })
     }
@@ -286,16 +277,14 @@ impl NativeWriter {
         publish_time: Option<u64>,
         sequence: u32,
     ) -> PyResult<()> {
-        self.write(python, "write a message", |archive| {
-            archive.write_message(
-                mcap::records::MessageHeader {
-                    channel_id,
-                    log_time,
-                    publish_time: publish_time.unwrap_or(log_time),
-                    sequence,
-                },
-                data,
-            )
+        self.with_active("write a message", |active| {
+            let header = mcap::records::MessageHeader {
+                channel_id,
+                log_time,
+                publish_time: publish_time.unwrap_or(log_time),
+                sequence,
+            };
+            write_archive!(active, python, write_message(header, data))
         })
     }
 
@@ -324,7 +313,7 @@ impl NativeWriter {
                     data,
                 ));
             }
-            active.write(messages.py(), |archive| archive.write_merged(batch))
+            write_archive!(active, messages.py(), write_merged(batch))
         })
     }
 
@@ -334,11 +323,12 @@ impl NativeWriter {
         name: String,
         data: BTreeMap<String, String>,
     ) -> PyResult<()> {
-        self.write(python, "add metadata", |archive| {
-            archive.write_metadata(&mcap::records::Metadata {
+        self.with_active("add metadata", |active| {
+            let metadata = mcap::records::Metadata {
                 name,
                 metadata: data,
-            })
+            };
+            write_archive!(active, python, write_metadata(&metadata))
         })
     }
 
@@ -352,14 +342,15 @@ impl NativeWriter {
         log_time: u64,
         create_time: u64,
     ) -> PyResult<()> {
-        self.write(python, "add an attachment", |archive| {
-            archive.attach(&mcap::Attachment {
+        self.with_active("add an attachment", |active| {
+            let attachment = mcap::Attachment {
                 name,
                 media_type,
                 data: Cow::Borrowed(data),
                 log_time,
                 create_time,
-            })
+            };
+            write_archive!(active, python, attach(&attachment))
         })
     }
 

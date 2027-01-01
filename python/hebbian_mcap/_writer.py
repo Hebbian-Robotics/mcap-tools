@@ -1,5 +1,3 @@
-"""Grouped MCAP writer backed by the shared Rust implementation."""
-
 from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import Path
@@ -17,19 +15,14 @@ class CompressionType(StrEnum):
     NONE = "none"
 
 
+def _positive_chunk_size(parameter: str, size: int) -> int:
+    if size < 1:
+        raise ValueError(f"{parameter} must be >= 1, got {size}")
+    return size
+
+
 class GroupedMcapWriter(NativeWriter):
-    """MCAP writer with per-group chunk streams.
-
-    Usage::
-
-        with GroupedMcapWriter(path) as writer:
-            schema_id = writer.register_schema(name, encoding, data)
-            channel_id = writer.register_channel(
-                topic, message_encoding, schema_id, group="cameras"
-            )
-            writer.write_message(channel_id, log_time, data, publish_time)
-            writer.add_metadata("episode/v1", {...})
-    """
+    """Write MCAP channels with independently buffered groups."""
 
     def __new__(
         cls,
@@ -44,22 +37,18 @@ class GroupedMcapWriter(NativeWriter):
 
         Groups omitted from a mapping use ``default_chunk_size``.
         """
-        chunk_size_by_group = {} if isinstance(chunk_size, int) else dict(chunk_size)
-        for group_name, group_chunk_size in chunk_size_by_group.items():
-            if group_chunk_size < 1:
-                raise ValueError(
-                    f"chunk size for group {group_name!r} must be >= 1, got {group_chunk_size}"
-                )
-        resolved_default_chunk_size = (
-            chunk_size if isinstance(chunk_size, int) else default_chunk_size
-        )
-        if resolved_default_chunk_size < 1:
-            parameter_name = "chunk_size" if isinstance(chunk_size, int) else "default_chunk_size"
-            raise ValueError(f"{parameter_name} must be >= 1, got {resolved_default_chunk_size}")
+        if isinstance(chunk_size, int):
+            chunk_size_by_group = {}
+            default_chunk_size = _positive_chunk_size("chunk_size", chunk_size)
+        else:
+            chunk_size_by_group = dict(chunk_size)
+            for group, size in chunk_size_by_group.items():
+                _positive_chunk_size(f"chunk size for group {group!r}", size)
+            default_chunk_size = _positive_chunk_size("default_chunk_size", default_chunk_size)
         return super().__new__(
             cls,
             str(output) if isinstance(output, Path) else output,
-            resolved_default_chunk_size,
+            default_chunk_size,
             chunk_size_by_group,
             compression,
             library if library is not None else DEFAULT_LIBRARY_IDENTIFIER,

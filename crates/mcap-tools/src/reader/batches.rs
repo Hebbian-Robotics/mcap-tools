@@ -17,21 +17,69 @@ pub struct BatchOptions {
 }
 
 impl BatchOptions {
+    fn resolve(self, summary: &mcap::Summary) -> BatchPlan {
+        let channel_ids = match self.channel_ids {
+            Some(mut ids) => {
+                ids.retain(|id| {
+                    summary.channels.get(id).is_some_and(|channel| {
+                        self.topics
+                            .as_ref()
+                            .is_none_or(|topics| topics.contains(&channel.topic))
+                    })
+                });
+                Some(ids)
+            }
+            None => self.topics.map(|topics| {
+                summary
+                    .channels
+                    .iter()
+                    .filter_map(|(&id, channel)| topics.contains(&channel.topic).then_some(id))
+                    .collect()
+            }),
+        };
+        BatchPlan {
+            channel_ids,
+            start_ns: self.start_ns,
+            end_ns: self.end_ns,
+            max_messages: self.max_messages,
+            max_bytes: self.max_bytes,
+            validate_crcs: self.validate_crcs,
+        }
+    }
+}
+
+struct BatchPlan {
+    channel_ids: Option<HashSet<u16>>,
+    start_ns: u64,
+    end_ns: Option<u64>,
+    max_messages: usize,
+    max_bytes: usize,
+    validate_crcs: bool,
+}
+
+impl BatchPlan {
     fn includes_time(&self, time: u64) -> bool {
         self.start_ns <= time && self.end_ns.is_none_or(|end| time < end)
+    }
+
+    fn includes_message(&self, header: &MessageHeader) -> bool {
+        self.includes_time(header.log_time)
+            && self
+                .channel_ids
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&header.channel_id))
     }
 
     fn includes_chunk(&self, index: &ChunkIndex, prune_channels: bool) -> bool {
         self.includes_time(index.message_start_time.max(self.start_ns))
             && index.message_end_time >= self.start_ns
             && self.channel_ids.as_ref().is_none_or(|ids| {
-                !ids.is_empty()
-                    && (!prune_channels
-                        || index.message_index_offsets.is_empty()
-                        || index
-                            .message_index_offsets
-                            .keys()
-                            .any(|id| ids.contains(id)))
+                !prune_channels
+                    || index.message_index_offsets.is_empty()
+                    || index
+                        .message_index_offsets
+                        .keys()
+                        .any(|id| ids.contains(id))
             })
     }
 }
@@ -112,7 +160,7 @@ impl<Payload> Ord for ChunkMessages<Payload> {
 struct BatchCursor<Storage: PayloadStorage> {
     recording: Recording,
     buffers: super::ChunkBuffers,
-    options: BatchOptions,
+    plan: BatchPlan,
     chunks: std::vec::IntoIter<ChunkIndex>,
     pending: BinaryHeap<Reverse<ChunkMessages<Storage::Bytes>>>,
     batches: HashMap<u16, ChannelBatch<Storage::Bytes>>,
@@ -130,32 +178,16 @@ impl Recording {
     /// Materialize each selected payload directly into the consumer's storage.
     pub fn batches_with<Storage: PayloadStorage>(
         mut self,
-        mut options: BatchOptions,
+        options: BatchOptions,
     ) -> Option<BatchReader<Storage>> {
         self.validate_chunk_indexes()?;
-        let summary = &mut self.summary;
-        // A chunk may have no message indexes. Resolve absent channels
-        // here so an empty selection never reads unrelated chunks.
-        if options.topics.is_some() || options.channel_ids.is_some() {
-            let topics = options.topics.take();
-            let ids = options
-                .channel_ids
-                .get_or_insert_with(|| summary.channels.keys().copied().collect());
-            ids.retain(|id| {
-                summary.channels.get(id).is_some_and(|channel| {
-                    topics
-                        .as_ref()
-                        .is_none_or(|names| names.contains(&channel.topic))
-                })
-            });
+        let plan = options.resolve(&self.summary);
+        if plan.channel_ids.as_ref().is_some_and(HashSet::is_empty) {
+            return Some(BatchReader(ReadState::Exhausted));
         }
-        let prune_channels = options
-            .channel_ids
-            .as_ref()
-            .is_some_and(|ids| !ids.is_empty())
-            && self.can_prune_channels();
+        let prune_channels = plan.channel_ids.is_some() && self.can_prune_channels();
         let mut chunks = std::mem::take(&mut self.summary.chunk_indexes);
-        chunks.retain(|index| options.includes_chunk(index, prune_channels));
+        chunks.retain(|index| plan.includes_chunk(index, prune_channels));
         chunks.sort_unstable_by_key(chunk_order);
         if !fits_window(&chunks, self.limit as u64) {
             return None;
@@ -163,7 +195,7 @@ impl Recording {
         Some(BatchReader(ReadState::Reading(Box::new(BatchCursor {
             recording: self,
             buffers: super::ChunkBuffers::default(),
-            options,
+            plan,
             chunks: chunks.into_iter(),
             pending: BinaryHeap::new(),
             batches: HashMap::new(),
@@ -205,17 +237,7 @@ impl<Storage: PayloadStorage> BatchReader<Storage> {
     /// Each full batch is emitted immediately. Remaining batches follow in
     /// the order of their first pending message. A read error ends the stream.
     pub fn next_batch(&mut self) -> Result<Option<ChannelBatch<Storage::Bytes>>> {
-        let result = match &mut self.0 {
-            ReadState::Reading(cursor) => cursor.read_next(),
-            ReadState::Exhausted => return Ok(None),
-            ReadState::Failed => return Err(ReadError::Failed),
-        };
-        match &result {
-            Ok(Some(_)) => {}
-            Ok(None) => self.0 = ReadState::Exhausted,
-            Err(_) => self.0 = ReadState::Failed,
-        }
-        result
+        self.0.next(BatchCursor::read_next)
     }
 }
 
@@ -225,7 +247,7 @@ impl<Storage: PayloadStorage> BatchCursor<Storage> {
         let offset = position.offset;
         let unpacked =
             self.recording
-                .read_chunk(offset, self.options.validate_crcs, &mut self.buffers)?;
+                .read_chunk(offset, self.plan.validate_crcs, &mut self.buffers)?;
         if unpacked.len() as u64 != index.uncompressed_size {
             return Err(ReadError::Invalid("chunk size disagrees with its index"));
         }
@@ -233,16 +255,10 @@ impl<Storage: PayloadStorage> BatchCursor<Storage> {
         Storage::with_copier(|copy_payload| {
             self.recording.visit_chunk_messages(
                 unpacked,
-                self.options.validate_crcs,
+                self.plan.validate_crcs,
                 |header, data| {
                     position.check_time(header.log_time)?;
-                    if self.options.includes_time(header.log_time)
-                        && self
-                            .options
-                            .channel_ids
-                            .as_ref()
-                            .is_none_or(|ids| ids.contains(&header.channel_id))
-                    {
+                    if self.plan.includes_message(&header) {
                         messages.push((header, copy_payload(data)));
                     }
                     Ok(())
@@ -304,8 +320,8 @@ impl<Storage: PayloadStorage> BatchCursor<Storage> {
             batch.publish_times.push(header.publish_time);
             batch.payload_bytes += payload.as_ref().len();
             batch.payloads.push(payload);
-            if batch.payloads.len() >= self.options.max_messages
-                || batch.payload_bytes >= self.options.max_bytes
+            if batch.payloads.len() >= self.plan.max_messages
+                || batch.payload_bytes >= self.plan.max_bytes
             {
                 self.pending_order.retain(|&id| id != channel_id);
                 return Ok(self.batches.remove(&channel_id));

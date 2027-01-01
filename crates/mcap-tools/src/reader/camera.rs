@@ -8,6 +8,8 @@ use crate::{
 use std::{ops::RangeInclusive, sync::Arc};
 
 pub const MAXIMUM_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const MAXIMUM_BATCH_FRAMES: usize = 32;
+const TARGET_BATCH_BYTES: usize = 1024 * 1024;
 
 pub struct CameraLimits {
     maximum_frames: u64,
@@ -226,8 +228,7 @@ impl CameraReader {
     ) -> std::result::Result<Vec<T>, E> {
         let mut batch = Vec::new();
         let mut bytes = 0;
-        // Keep the handoff small even for high-rate cameras. A large frame can travel alone.
-        while batch.len() < 32 && bytes < 1024 * 1024 {
+        while batch.len() < MAXIMUM_BATCH_FRAMES && bytes < TARGET_BATCH_BYTES {
             // Reading consumes the lookahead. Only commit the next cursor once the
             // entire frame, including a caller-supplied decoder, has succeeded.
             let data = match std::mem::replace(&mut self.state, ReadState::Failed) {

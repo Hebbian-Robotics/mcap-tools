@@ -16,7 +16,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 #[pyfunction]
 fn verify_integrity(python: Python<'_>, path: PathBuf) -> PyResult<()> {
     python
-        .detach(move || integrity::verify_integrity(path, 256 * 1024 * 1024))
+        .detach(move || integrity::verify_integrity(path, crate::INDEXED_READ_LIMIT_BYTES))
         .map_err(|error| match error {
             ReadError::Io(cause) if cause.kind() != ErrorKind::UnexpectedEof => cause.into(),
             ReadError::Unsupported(_)

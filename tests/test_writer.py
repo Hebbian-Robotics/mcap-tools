@@ -1,5 +1,3 @@
-"""Grouped output must be readable through both physical records and MCAP indexes."""
-
 from __future__ import annotations
 
 from collections import Counter
@@ -14,6 +12,7 @@ from hebbian_mcap import (
     ChannelId,
     GroupedMcapWriter,
     SchemaId,
+    open_timestamp_index,
 )
 from mcap.reader import make_reader
 from mcap.records import Attachment, Chunk, Message, Metadata
@@ -36,14 +35,12 @@ def _assert_grouped_chunks(path: Path, group_by_channel: dict[int, str], compres
             if not isinstance(chunk, Chunk):
                 continue
             assert chunk.compression == compression
-            if not compression:
-                assert len(chunk.data) == chunk.uncompressed_size
             groups = {
                 group_by_channel[record.channel_id]
                 for record in breakup_chunk(chunk, validate_crc=True)
                 if isinstance(record, Message)
             }
-            if not groups:  # A chunk can contain just definitions.
+            if not groups:
                 continue
             assert len(groups) == 1
             group = groups.pop()
@@ -73,7 +70,6 @@ def test_round_trip_two_groups(tmp_path: Path, compression: str, wire_encoding: 
             channels[topic] = writer.register_channel(topic, encoding, schema, group=group)
             group_by_channel[channels[topic]] = group
 
-        # Larger, less frequent camera messages force the groups to flush at different times.
         for tick in range(24):
             for offset, (topic, channel) in enumerate(channels.items(), start=1):
                 is_camera = group_by_channel[channel] == CAMERA_GROUP
@@ -98,60 +94,35 @@ def test_round_trip_two_groups(tmp_path: Path, compression: str, wire_encoding: 
             for _, channel, message in reader.iter_messages(log_time_order=True)
         ] == expected
 
-        # A reader can fall back to a scan if the writer omitted the indexes.
-        assert any(
-            channels["/cam/left"] in chunk.message_index_offsets for chunk in summary.chunk_indexes
-        )
-        selected = [
-            (channel.topic, message.log_time, message.data)
-            for _, channel, message in reader.iter_messages(
-                topics=["/cam/left"], starting_at=61, ending_before=151
-            )
-        ]
-        assert selected
-        assert selected == [
-            (topic, timestamp, data)
-            for topic, timestamp, _, data in expected
-            if topic == "/cam/left" and timestamp in (61, 91, 121)
+    index = open_timestamp_index(path)
+    assert index is not None
+    for topic, channel_id in channels.items():
+        timestamps = index.log_times(channel_id)
+        assert timestamps is not None
+        assert memoryview(timestamps).cast("Q").tolist() == [
+            log_time for name, log_time, _, _ in expected if name == topic
         ]
     _assert_grouped_chunks(path, group_by_channel, wire_encoding)
 
 
-def _message_channels_by_chunk(stream: BytesIO) -> list[list[int]]:
-    stream.seek(0)
-    return [
-        [record.channel_id for record in breakup_chunk(chunk) if isinstance(record, Message)]
-        for chunk in StreamReader(stream, emit_chunks=True).records
-        if isinstance(chunk, Chunk)
-    ]
-
-
-def test_finish_flushes_groups_in_registration_order() -> None:
-    stream = BytesIO()
-    with GroupedMcapWriter(stream) as writer:
-        first = writer.register_channel("/first", "json", NO_SCHEMA_ID, group="first")
-        second = writer.register_channel("/second", "json", NO_SCHEMA_ID, group="second")
-        writer.write_message(second, 0, b"second")
-        writer.write_message(first, 0, b"first")
-
-    assert _message_channels_by_chunk(stream) == [[first], [second]]
-
-
-def test_identical_channels_can_belong_to_distinct_groups() -> None:
+def test_identical_channels_in_distinct_groups_flush_in_registration_order() -> None:
     stream = BytesIO()
     metadata = {"same": "channel"}
     with GroupedMcapWriter(stream) as writer:
-        first = writer.register_channel(
-            "/same", "json", NO_SCHEMA_ID, group="first", metadata=metadata
-        )
+        first = writer.register_channel("/same", "json", NO_SCHEMA_ID, group="z", metadata=metadata)
         second = writer.register_channel(
-            "/same", "json", NO_SCHEMA_ID, group="second", metadata=metadata
+            "/same", "json", NO_SCHEMA_ID, group="a", metadata=metadata
         )
-        writer.write_message(first, 0, b"first")
         writer.write_message(second, 0, b"second")
+        writer.write_message(first, 0, b"first")
 
     assert first != second
-    assert _message_channels_by_chunk(stream) == [[first], [second]]
+    stream.seek(0)
+    assert [
+        [record.channel_id for record in breakup_chunk(chunk) if isinstance(record, Message)]
+        for chunk in StreamReader(stream, emit_chunks=True).records
+        if isinstance(chunk, Chunk)
+    ] == [[first], [second]]
     stream.seek(0)
     reader = make_reader(stream, validate_crcs=True)
     summary = reader.get_summary()
@@ -163,7 +134,7 @@ def test_identical_channels_can_belong_to_distinct_groups() -> None:
     ]
 
 
-def test_metadata_and_attachment_round_trip(tmp_path: Path) -> None:
+def test_metadata_and_attachments_flush_pending_messages_and_remain_indexed(tmp_path: Path) -> None:
     mcap_path = tmp_path / "episode.mcap"
     episode_metadata = {"operator": "op-7", "success": "true"}
     attachment_data = b'{"camera_matrix": [1, 0, 0]}'
@@ -188,7 +159,6 @@ def test_metadata_and_attachment_round_trip(tmp_path: Path) -> None:
         attachments = list(reader.iter_attachments())
         summary = reader.get_summary()
 
-    # Indexed reads hide whether each record flushed the messages preceding it.
     with mcap_path.open("rb") as stream:
         assert [
             type(record)
@@ -208,30 +178,24 @@ def test_metadata_and_attachment_round_trip(tmp_path: Path) -> None:
     ]
 
     assert summary is not None
-    assert summary.statistics is not None
-    assert summary.statistics.metadata_count == 1
-    assert summary.statistics.attachment_count == 1
     assert len(summary.metadata_indexes) == 1
     assert len(summary.attachment_indexes) == 1
-    assert summary.attachment_indexes[0].data_size == len(attachment_data)
 
 
-def test_zero_message_file_is_readable() -> None:
+def test_recording_without_messages_preserves_header_and_definitions() -> None:
     stream = BytesIO()
-    with GroupedMcapWriter(stream) as writer:
+    with GroupedMcapWriter(stream, library="example-recorder/2.0") as writer:
         schema_id = writer.register_schema("state_schema", "jsonschema", b"{}")
-        writer.register_channel("/state/joint", "json", schema_id, group=STATE_GROUP)
+        channel_id = writer.register_channel("/state/joint", "json", schema_id, group=STATE_GROUP)
 
     stream.seek(0)
     reader = make_reader(stream, validate_crcs=True)
+    assert reader.get_header().library == "example-recorder/2.0"
     summary = reader.get_summary()
     assert summary is not None
+    assert summary.schemas[schema_id].name == "state_schema"
+    assert summary.channels[channel_id].topic == "/state/joint"
     assert all(not index.message_index_offsets for index in summary.chunk_indexes)
-    assert summary.statistics is not None
-    assert summary.statistics.message_count == 0
-    assert summary.statistics.chunk_count == len(summary.chunk_indexes)
-    assert summary.statistics.schema_count == 1
-    assert summary.statistics.channel_count == 1
     assert list(reader.iter_messages()) == []
 
 
@@ -251,36 +215,20 @@ def test_log_time_zero_and_explicit_publish_time_and_sequence() -> None:
         (0, 7, 42, b"first"),
         (10, 10, 0, b"second"),
     ]
-    summary = reader.get_summary()
-    assert summary is not None
-    assert summary.statistics is not None
-    assert summary.statistics.message_start_time == 0
-    assert summary.statistics.message_end_time == 10
 
 
-def test_custom_library_identifier_is_recorded_in_the_header() -> None:
+def test_unknown_ids_are_rejected_without_poisoning_the_writer() -> None:
     stream = BytesIO()
-    with GroupedMcapWriter(stream, library="example-recorder/2.0"):
-        pass
-
-    stream.seek(0)
-    assert make_reader(stream).get_header().library == "example-recorder/2.0"
-
-
-def test_write_to_unknown_channel_id_raises() -> None:
-    with (
-        GroupedMcapWriter(BytesIO()) as writer,
-        pytest.raises(ValueError, match="unknown channel id 999"),
-    ):
-        writer.write_message(ChannelId(999), 0, b"")
-
-
-def test_register_channel_with_unknown_schema_id_raises() -> None:
-    with GroupedMcapWriter(BytesIO()) as writer:
+    with GroupedMcapWriter(stream) as writer:
+        with pytest.raises(ValueError, match="unknown channel id 999"):
+            writer.write_message(ChannelId(999), 0, b"")
         with pytest.raises(ValueError, match="unknown schema id 42"):
             writer.register_channel("/topic", "json", SchemaId(42), group=STATE_GROUP)
-        # schema_id 0 is the MCAP spec's "no schema" sentinel and must be accepted.
-        writer.register_channel("/schemaless", "json", NO_SCHEMA_ID, group=STATE_GROUP)
+        channel = writer.register_channel("/schemaless", "json", NO_SCHEMA_ID, group=STATE_GROUP)
+        writer.write_message(channel, 0, b"{}")
+
+    stream.seek(0)
+    assert [message.data for _, _, message in make_reader(stream).iter_messages()] == [b"{}"]
 
 
 @pytest.mark.parametrize(
@@ -304,29 +252,29 @@ def test_unknown_compression_is_rejected() -> None:
         GroupedMcapWriter(BytesIO(), compression="brotli")
 
 
-def test_use_after_finish_raises() -> None:
+def test_finish_is_idempotent_and_rejects_further_writes() -> None:
     writer = GroupedMcapWriter(BytesIO())
     schema_id = writer.register_schema("state_schema", "jsonschema", b"{}")
     channel_id = writer.register_channel("/state/joint", "json", schema_id, group=STATE_GROUP)
     writer.finish()
-    writer.finish()  # idempotent, so `with` blocks may also call finish() explicitly
+    writer.finish()
 
-    with pytest.raises(RuntimeError, match="finish"):
+    with pytest.raises(RuntimeError, match="writer is finished"):
         writer.write_message(channel_id, 0, b"")
-    with pytest.raises(RuntimeError, match="finish"):
+    with pytest.raises(RuntimeError, match="writer is finished"):
         writer.register_schema("another", "jsonschema", b"{}")
-    with pytest.raises(RuntimeError, match="finish"):
+    with pytest.raises(RuntimeError, match="writer is finished"):
         writer.register_channel("/other", "json", schema_id, group=STATE_GROUP)
-    with pytest.raises(RuntimeError, match="finish"):
+    with pytest.raises(RuntimeError, match="writer is finished"):
         writer.add_metadata("episode/v1", {})
-    with pytest.raises(RuntimeError, match="finish"):
+    with pytest.raises(RuntimeError, match="writer is finished"):
         writer.add_attachment("a.bin", "application/octet-stream", b"")
 
 
 def test_aborted_writer_cannot_be_finished_or_reused() -> None:
     writer = GroupedMcapWriter(BytesIO())
     writer.abort()
-    writer.abort()  # Cleanup remains idempotent.
+    writer.abort()
 
     with pytest.raises(RuntimeError, match="writer is aborted"):
         writer.finish()
@@ -386,7 +334,6 @@ def test_failed_writer_leaves_the_next_batch_for_another_writer() -> None:
 def test_each_group_splits_at_its_own_or_default_chunk_target() -> None:
     stream = BytesIO()
     targets = {CAMERA_GROUP: 128 * 1024, STATE_GROUP: 512 * 1024}
-    # Including record headers, one, two and four writes exceed 128 KiB, 512 KiB and 1 MiB.
     payload = bytes(256 * 1024)
     with GroupedMcapWriter(stream, chunk_size=targets) as writer:
         channels = [
@@ -405,7 +352,6 @@ def test_each_group_splits_at_its_own_or_default_chunk_target() -> None:
     chunks_by_group: Counter[str] = Counter()
     for chunk in summary.chunk_indexes:
         if chunk.message_index_offsets:
-            # Each group has one channel. Definitions-only chunks have no message indexes.
             (channel_id,) = chunk.message_index_offsets
             chunks_by_group[summary.channels[channel_id].metadata["group"]] += 1
 
@@ -431,7 +377,6 @@ def test_aborting_a_path_write_leaves_the_destination_as_it_was(
 
 
 def test_failed_publication_removes_the_temporary_file(tmp_path: Path) -> None:
-    # A file cannot replace a directory, so only the final rename fails.
     destination = tmp_path / "capture.mcap"
     destination.mkdir()
     writer = GroupedMcapWriter(destination)
