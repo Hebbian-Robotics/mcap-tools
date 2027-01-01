@@ -1,7 +1,3 @@
-// Turns a camera's `foxglove.CompressedVideo` packets from a recording's MCAP
-// into an MP4 the browser plays natively: the H.264 is repackaged, never
-// re-encoded, and each packet keeps its capture time.
-
 import {
   BufferTarget,
   EncodedPacket,
@@ -23,7 +19,7 @@ const SPS_NAL_UNIT_TYPE = 7;
 const PPS_NAL_UNIT_TYPE = 8;
 const VIDEO_DATA_FIELD = 3;
 
-/** The `data` field (number 3) of a `foxglove.CompressedVideo` message. */
+/** Borrow the last top-level `data` field of a `foxglove.CompressedVideo` message. */
 export function compressedVideoData(message: Uint8Array): Uint8Array {
   let position = 0;
   let data: Uint8Array | undefined;

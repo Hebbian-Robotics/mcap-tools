@@ -15,9 +15,7 @@ import {
 } from "../src/compressed-video.js";
 import { readVideoWindow, type VideoMessages } from "../src/video-window.js";
 
-// A production MCAP writer captured these H.264 access units at irregular times.
-// Ignore application metadata: the decoder only needs the standard video schema.
-function capturedVideoMessages(): VideoPacket[] {
+function capturedVideoMessages() {
   const reader = new McapStreamReader({
     decompressHandlers: { zstd: (compressed) => decompress(compressed) },
   });
@@ -40,15 +38,22 @@ function capturedVideoMessages(): VideoPacket[] {
         data: record.data,
       });
   }
-  return packets.slice(0, 3);
+  const [first, second, third] = packets;
+  if (!first || !second || !third) throw Error("Fixture needs three frames");
+  return [first, second, third] as const;
 }
 
-function videoPackets() {
-  return capturedVideoMessages().map((packet) => ({
-    ...packet,
-    data: compressedVideoData(packet.data),
-  }));
+const capturedMessages = capturedVideoMessages();
+function videoPacket(message: VideoPacket) {
+  return { ...message, data: compressedVideoData(message.data) };
 }
+
+const firstPacket = videoPacket(capturedMessages[0]);
+const capturedPackets = [
+  firstPacket,
+  videoPacket(capturedMessages[1]),
+  videoPacket(capturedMessages[2]),
+];
 
 async function inspectMp4(mp4: Uint8Array) {
   using input = new Input({
@@ -72,79 +77,54 @@ async function inspectMp4(mp4: Uint8Array) {
   };
 }
 
-function annexBNalUnitStart(data: Uint8Array, nalUnitType: number): number {
-  for (let index = 0; index + 3 < data.length; index++) {
-    const header = data[index + 3];
-    if (
-      data[index] === 0 &&
-      data[index + 1] === 0 &&
-      data[index + 2] === 1 &&
-      header !== undefined &&
-      (header & 0x1f) === nalUnitType
-    )
-      return index > 0 && data[index - 1] === 0 ? index - 1 : index;
-  }
-  throw new Error(`Fixture packet has no NAL unit type ${nalUnitType}`);
-}
-
-test("remuxing preserves captured frame intervals and picture size", async () => {
-  const mp4 = await inspectMp4(await remuxToMp4(videoPackets(), 16, 8));
+test("remuxing preserves capture times, picture size and seek points", async () => {
+  const nextKeyframe = {
+    ...firstPacket,
+    logTimeNanoseconds: firstPacket.logTimeNanoseconds + 250_000_000n,
+  };
+  const mp4 = await inspectMp4(
+    await remuxToMp4([...capturedPackets, nextKeyframe], 16, 8),
+  );
   expect([mp4.codec, mp4.displayWidth, mp4.displayHeight]).toEqual([
     "avc",
     16,
     8,
   ]);
-  // Players seek to key frames, so a mislabeled delta frame breaks seeking.
-  expect(mp4.packetTypes).toEqual(["key", "delta", "delta"]);
-  expect(mp4.timestamps).toHaveLength(3);
-  for (const [index, expected] of [0, 0.066667, 0.175111].entries())
+  expect(mp4.packetTypes).toEqual(["key", "delta", "delta", "key"]);
+  for (const [index, expected] of [0, 0.066667, 0.175111, 0.25].entries())
     expect(mp4.timestamps[index]).toBeCloseTo(expected, 4);
-});
-
-test("remux labels later key frames as seek points", async () => {
-  const packets = videoPackets();
-  const [first, second] = packets;
-  if (!first || !second) throw new Error("Fixture needs two video packets");
-  second.data = first.data;
-
-  const mp4 = await inspectMp4(await remuxToMp4(packets, 16, 8));
-
-  expect(mp4.packetTypes).toEqual(["key", "key", "delta"]);
 });
 
 test("an empty clip is refused instead of producing an unusable movie", async () => {
   await expect(remuxToMp4([], 16, 8)).rejects.toThrow("No video packets");
 });
 
-test("remux rejects a first packet with parameter sets but no key frame", async () => {
-  const packets = videoPackets();
-  const [first, second] = packets;
-  if (!first || !second) throw new Error("Fixture needs two video packets");
-  const parameterSets = Uint8Array.of(
-    ...[0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x0a],
-    ...[0, 0, 0, 1, 0x68, 0xce],
-  );
-  first.data = Uint8Array.of(...parameterSets, ...second.data);
-  await expect(remuxToMp4(packets, 16, 8)).rejects.toThrow(
-    "must be a key frame with SPS and PPS",
-  );
-});
+const sequenceParameters = Buffer.from(
+  "000000016764000aacb4ff2e02200000030060000014d1e244d4",
+  "hex",
+);
+const pictureParameters = Buffer.from("0000000168ef0fcb", "hex");
+const idrPicture = Buffer.from(
+  "0000000165888404bfe4ff05e0fef43b53c58fff",
+  "hex",
+);
+const deltaPicture = Buffer.from("00000001419a262097fffee0", "hex");
 
-test("remux rejects a first key frame without parameter sets", async () => {
-  const packets = videoPackets();
-  const [first] = packets;
-  if (!first) throw new Error("Fixture needs a video packet");
-  first.data = first.data.subarray(annexBNalUnitStart(first.data, 5));
-  await expect(remuxToMp4(packets, 16, 8)).rejects.toThrow(
-    "must be a key frame with SPS and PPS",
-  );
+test.each([
+  ["IDR", Buffer.concat([sequenceParameters, pictureParameters, deltaPicture])],
+  ["SPS", Buffer.concat([pictureParameters, idrPicture])],
+  ["PPS", Buffer.concat([sequenceParameters, idrPicture])],
+] as const)("remux rejects a first packet missing %s", async (_, data) => {
+  await expect(
+    remuxToMp4([{ logTimeNanoseconds: 0n, data }], 16, 8),
+  ).rejects.toThrow("must be a key frame with SPS and PPS");
 });
 
 test.each([
   [0, 8],
   [16, 0],
 ])("remux rejects invalid picture dimensions %#", async (width, height) => {
-  await expect(remuxToMp4(videoPackets(), width, height)).rejects.toThrow(
+  await expect(remuxToMp4(capturedPackets, width, height)).rejects.toThrow(
     RangeError,
   );
 });
@@ -171,61 +151,33 @@ test.each([
 ] as const)(
   "rejects malformed protobuf after valid video data: %s",
   (_, suffix, error) => {
-    // A missing payload must not mask a skipped or malformed trailing field.
     const encoded = Uint8Array.of(0x1a, 1, 42, ...suffix);
     expect(() => compressedVideoData(encoded)).toThrow(error);
   },
 );
 
-test("video payload survives unknown uint64 and length-delimited fields", () => {
-  const encoded = new Uint8Array([
-    0x20,
-    ...Array<number>(9).fill(0xff),
-    1,
-    0x2a,
-    2,
-    8,
-    9,
-    0x1a,
-    2,
-    4,
-    5,
-  ]);
-  expect(compressedVideoData(encoded)).toEqual(new Uint8Array([4, 5]));
-});
-
-test("video payload uses the last occurrence of the protobuf data field", () => {
+test("last top-level video field wins across unknown protobuf fields", () => {
+  const unknownUint64 = [0x20, ...Array<number>(9).fill(0xff), 1];
+  const unknownBytes = [0x2a, 2, 8, 9];
+  const nestedVideo = [0x2b, 0x1a, 1, 9, 0x2c];
   const encoded = Uint8Array.of(
-    0x1a,
-    1,
-    4,
-    0x1a,
-    2,
-    5,
-    6,
-    // An unknown group also has a field numbered 3, scoped to the group.
-    0x2b,
-    0x1a,
-    1,
-    9,
-    0x2c,
+    ...[0x1a, 1, 4],
+    ...unknownUint64,
+    ...unknownBytes,
+    ...[0x1a, 2, 5, 6],
+    ...nestedVideo,
   );
   expect(compressedVideoData(encoded)).toEqual(Uint8Array.of(5, 6));
 });
 
 test("remux rejects packets whose capture times repeat", async () => {
-  const packets = videoPackets();
-  const [first, second] = packets;
-  if (!first || !second) throw new Error("Fixture needs two video packets");
-  second.logTimeNanoseconds = first.logTimeNanoseconds;
-  await expect(remuxToMp4(packets, 16, 8)).rejects.toThrow(
+  await expect(remuxToMp4([firstPacket, firstPacket], 16, 8)).rejects.toThrow(
     "strictly increasing",
   );
 });
 
 test("seeking restores the preceding independent frame for each camera without including the next window", async () => {
-  const [first, delta] = capturedVideoMessages();
-  if (!first || !delta) throw Error("Missing fixture frames");
+  const [first, delta] = capturedMessages;
   const second = 1_000_000_000n;
   const messages: VideoMessages = async function* (
     topics,
@@ -276,8 +228,7 @@ test("seeking restores the preceding independent frame for each camera without i
 });
 
 test("a held image remains seekable until its display end across windows", async () => {
-  const [image] = capturedVideoMessages();
-  if (!image) throw Error("Missing fixture frame");
+  const [image] = capturedMessages;
   const second = 1_000_000_000n;
   const messages: VideoMessages = async function* (_topics, start, end) {
     if (start <= 0n && end > 0n)

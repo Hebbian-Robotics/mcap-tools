@@ -15,6 +15,9 @@ import {
   sparseChunkReads,
 } from "../src/http-range-readable.js";
 
+const PAGE_BYTES = 4 * 1024 * 1024;
+const expectedSamples = Array.from({ length: 22 }, (_, index) => index);
+
 type RangeResponse =
   | "partial"
   | "full"
@@ -95,30 +98,10 @@ test.each([
 );
 
 test("a transient outage during concurrent indexed playback retries once for all readers", async () => {
-  const recording = new TempBuffer();
-  const writer = new McapWriter({ writable: recording, chunkSize: 1 });
-  await writer.start();
-  const channelId = await writer.registerChannel({
-    topic: "/samples",
-    schemaId: 0,
-    messageEncoding: "binary",
-    metadata: new Map(),
-  });
-  const samples = Array.from({ length: 100 }, (_, index) => index);
-  for (const sequence of samples) {
-    const logTime = BigInt(sequence);
-    await writer.addMessage({
-      channelId,
-      sequence,
-      logTime,
-      publishTime: logTime,
-      data: Uint8Array.of(sequence),
-    });
-  }
-  await writer.end();
+  const { content } = await interleavedRecording(0);
   let requests = 0;
   await withRecording(
-    recording.get(),
+    content,
     (request) => {
       requests = request;
       return request === 1 ? 503 : "partial";
@@ -127,31 +110,35 @@ test("a transient outage during concurrent indexed playback retries once for all
       async function play() {
         const reader = await McapIndexedReader.Initialize({ readable });
         const values = [];
-        for await (const message of reader.readMessages())
+        for await (const message of reader.readMessages({
+          topics: ["/samples"],
+        }))
           values.push(message.data[0]);
         return values;
       }
-      expect(await Promise.all([play(), play()])).toEqual([samples, samples]);
+      expect(await Promise.all([play(), play()])).toEqual([
+        expectedSamples,
+        expectedSamples,
+      ]);
       expect(requests).toBe(2);
     },
   );
 });
 
 test("reads across a page boundary are exact and cannot mutate later reads", async () => {
-  const boundary = 4 * 1024 * 1024;
-  const content = new Uint8Array(boundary + 5);
-  content.set([1, 2, 3, 4, 5, 6, 7], boundary - 2);
+  const content = new Uint8Array(PAGE_BYTES + 5);
+  content.set([1, 2, 3, 4, 5, 6, 7], PAGE_BYTES - 2);
   await withRecording(
     content,
     () => "partial",
     async (readable) => {
-      const first = await readable.read(BigInt(boundary - 2), 7n);
+      const first = await readable.read(BigInt(PAGE_BYTES - 2), 7n);
       expect([...first]).toEqual([1, 2, 3, 4, 5, 6, 7]);
       first.fill(0);
-      expect([...(await readable.read(BigInt(boundary - 1), 4n))]).toEqual([
+      expect([...(await readable.read(BigInt(PAGE_BYTES - 1), 4n))]).toEqual([
         2, 3, 4, 5,
       ]);
-      await expect(readable.read(BigInt(boundary), 6n)).rejects.toThrow(
+      await expect(readable.read(BigInt(PAGE_BYTES), 6n)).rejects.toThrow(
         RangeError,
       );
     },
@@ -159,10 +146,8 @@ test("reads across a page boundary are exact and cannot mutate later reads", asy
 });
 
 test("a read larger than a cached page returns every requested byte", async () => {
-  const content = Uint8Array.from(
-    { length: 4 * 1024 * 1024 + 9 },
-    (_, index) => index % 251,
-  );
+  const pattern = Uint8Array.from({ length: 251 }, (_, index) => index);
+  const content = Buffer.alloc(PAGE_BYTES + 9, pattern);
   await withRecording(
     content,
     () => "partial",
@@ -175,20 +160,19 @@ test("a read larger than a cached page returns every requested byte", async () =
 });
 
 test("cancelling an uncached range during download preserves the cancellation reason", async () => {
-  const content = new Uint8Array(4 * 1024 * 1024 + 1);
+  const content = new Uint8Array(PAGE_BYTES + 1);
+  const cancellation = new Error("Seek superseded");
   const seek = new AbortController();
   await withRecording(
     content,
     () => {
-      seek.abort();
+      seek.abort(cancellation);
       return "partial";
     },
     async (readable) => {
       await expect(
-        readable
-          .read(0n, BigInt(content.length), seek.signal)
-          .then((bytes) => bytes.length),
-      ).rejects.toMatchObject({ name: "AbortError" });
+        readable.read(0n, BigInt(content.length), seek.signal),
+      ).rejects.toBe(cancellation);
     },
   );
 });
@@ -214,8 +198,10 @@ function chunkRange({
   return `bytes=${start}-${start + chunkLength + messageIndexLength - 1n}`;
 }
 
-async function interleavedRecording() {
-  const recording = new TempBuffer();
+async function interleavedRecording(paddingBytes: number) {
+  const recording = new TempBuffer(
+    new ArrayBuffer(2 * paddingBytes + 64 * 1024),
+  );
   const writer = new McapWriter({ writable: recording, chunkSize: 1 });
   await writer.start();
   const register = (topic: string) =>
@@ -235,9 +221,8 @@ async function interleavedRecording() {
       publishTime: BigInt(sequence),
       data,
     });
-  // Only the two outer samples share pages with the header and summary.
   await append(samples, 0, Uint8Array.of(0));
-  const padding = new Uint8Array(4 * 1024 * 1024);
+  const padding = new Uint8Array(paddingBytes);
   await append(video, 0, padding);
   for (let sequence = 1; sequence <= 20; sequence++) {
     await append(samples, sequence, Uint8Array.of(sequence));
@@ -246,11 +231,14 @@ async function interleavedRecording() {
   await append(video, 21, padding);
   await append(samples, 21, Uint8Array.of(21));
   await writer.end();
-  return { content: recording.get(), samples };
+  return {
+    content: recording.get().subarray(0, Number(recording.position())),
+    samples,
+  };
 }
 
 test("a sparse scan overlaps bounded requests for only the selected chunks and their indexes", async () => {
-  const { content, samples } = await interleavedRecording();
+  const { content, samples } = await interleavedRecording(PAGE_BYTES);
   const fetched: string[] = [];
   let active = 0;
   let peak = 0;
@@ -266,6 +254,7 @@ test("a sparse scan overlaps bounded requests for only the selected chunks and t
     async (readable) => {
       const reader = await McapIndexedReader.Initialize({ readable });
       fetched.length = 0;
+      peak = 0;
       const topics = ["/samples"];
       const values = [];
       for await (const message of reader.readMessages({
@@ -273,9 +262,10 @@ test("a sparse scan overlaps bounded requests for only the selected chunks and t
         readOptions: sparseChunkReads(reader, topics),
       }))
         values.push(message.data[0]);
-      expect(values).toEqual(Array.from({ length: 22 }, (_, i) => i));
+      expect(values).toEqual(expectedSamples);
       expect(peak).toBeGreaterThan(1);
       expect(peak).toBeLessThanOrEqual(8);
+      // The header and summary pages already contain the two outer samples.
       const expected = reader.chunkIndexes
         .filter((chunk) => chunk.messageIndexOffsets.has(samples))
         .slice(1, -1)
@@ -295,7 +285,7 @@ test("a sparse scan overlaps bounded requests for only the selected chunks and t
 });
 
 test("a retried scan recovers from both requested and speculative access failures", async () => {
-  const { content, samples } = await interleavedRecording();
+  const { content, samples } = await interleavedRecording(PAGE_BYTES);
   let allowed: string | undefined;
   await withRecording(
     content,

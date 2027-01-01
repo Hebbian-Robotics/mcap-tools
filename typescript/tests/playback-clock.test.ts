@@ -24,7 +24,9 @@ function animationFrames() {
   };
 }
 
-function cameraClip(readyState: number): SyncedClip & { failed: boolean } {
+function cameraClip(
+  readyState: number,
+): SyncedClip & { failed: boolean; idle?: boolean } {
   const video = {
     seeking: false,
     readyState,
@@ -44,7 +46,10 @@ function cameraClip(readyState: number): SyncedClip & { failed: boolean } {
     startTime: 0,
     durationSeconds: 10,
     failed: false,
-    setIdle: () => {},
+    idle: undefined,
+    setIdle(idle: boolean) {
+      this.idle = idle;
+    },
   };
 }
 
@@ -99,10 +104,10 @@ test("a failed active clip does not hold other cameras or the recording clock", 
 test("destroying the clock during notification stops the animation loop", () => {
   const frames = animationFrames();
   const clock = new RecordingClock(0, 10, []);
-  const destroyOnChange = vi.fn(() => clock.destroy());
-  clock.onChange(destroyOnChange);
+  clock.onChange(() => clock.destroy());
+  clock.play();
   frames.tick(0);
-  expect(destroyOnChange).toHaveBeenCalled();
+  expect(clock.playing).toBe(false);
   expect(frames.pending.size).toBe(0);
 });
 
@@ -110,39 +115,30 @@ test("destroy during setIdle stops the current frame and its successors", () => 
   const frames = animationFrames();
   const firstClip = cameraClip(4);
   const secondClip = cameraClip(4);
-  const play = vi.spyOn(firstClip.video, "play");
-  const laterListener = vi.fn();
   const clock = new RecordingClock(0, 1, [firstClip, secondClip]);
-  firstClip.setIdle = vi.fn(() => clock.destroy());
-  secondClip.setIdle = vi.fn();
-  clock.onChange(laterListener);
+  firstClip.setIdle = () => clock.destroy();
+  clock.onChange(() => {
+    throw Error("Clock notified after destruction");
+  });
   clock.play();
   frames.tick(0);
-  expect(firstClip.setIdle).toHaveBeenCalled();
+  expect(clock.playing).toBe(false);
   expect(firstClip.video.paused).toBe(true);
-  expect(play).not.toHaveBeenCalled();
-  expect(secondClip.setIdle).not.toHaveBeenCalled();
-  expect(laterListener).not.toHaveBeenCalled();
-  expect(frames.pending.size).toBe(0);
-  clock.destroy();
+  expect(secondClip.idle).toBeUndefined();
   expect(frames.pending.size).toBe(0);
 });
 
 test("continuous playback stops at the earliest crossed loading clip", () => {
   const frames = animationFrames();
-  const firstIdle = vi.fn();
-  const laterIdle = vi.fn();
   const first = {
     ...cameraClip(0),
     startTime: 1,
     durationSeconds: 0.2,
-    setIdle: firstIdle,
   };
   const later = {
     ...cameraClip(0),
     startTime: 1.5,
     durationSeconds: 0.2,
-    setIdle: laterIdle,
   };
   const failed = {
     ...cameraClip(0),
@@ -165,9 +161,9 @@ test("continuous playback stops at the earliest crossed loading clip", () => {
   frames.tick(1000);
   expect(clock.currentTime).toBe(1);
   expect(clock.buffering).toBe(true);
-  expect(firstIdle).toHaveBeenLastCalledWith(false);
+  expect(first.idle).toBe(false);
   expect(first.video.paused).toBe(false);
-  expect(laterIdle).toHaveBeenLastCalledWith(true);
+  expect(later.idle).toBe(true);
 
   frames.tick(1100);
   expect(clock.currentTime).toBe(1);
@@ -211,17 +207,6 @@ test("skimming seeks a paused clip to the clock after its last seek finishes", (
   expect(clip.video.currentTime).toBe(5);
 });
 
-test("continuous playback applies the clock rate to its clips", () => {
-  const frames = animationFrames();
-  const clip = cameraClip(4);
-  const clock = new RecordingClock(0, 10, [clip]);
-  clock.playbackRate = 2;
-  clock.play();
-  frames.tick(0);
-  expect(clip.video.playbackRate).toBe(2);
-  expect(clip.video.paused).toBe(false);
-});
-
 test("seeks stay within the recording", () => {
   animationFrames();
   const clock = new RecordingClock(5, 10, []);
@@ -253,6 +238,8 @@ test("replacing a buffered window keeps the recording clock and seeks past the k
   clock.playbackRate = 2;
   clock.play();
   frames.tick(0);
+  expect(initial.video.playbackRate).toBe(2);
+  expect(initial.video.paused).toBe(false);
   const upcoming = { ...cameraClip(4), startTime: 5, prerollSeconds: 0.15 };
   clock.setClips([upcoming]);
   frames.tick(50);

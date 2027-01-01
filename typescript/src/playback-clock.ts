@@ -1,7 +1,3 @@
-// One recording clock that every clip follows. The clock, not any video, owns
-// time: a clip only plays while the clock is inside it, and is nudged back
-// whenever it drifts. The clock holds while an active clip is still loading.
-
 export interface SyncedClip {
   readonly video: HTMLVideoElement;
   /** Visible start in Unix seconds, excluding any decoder preroll. */
@@ -16,14 +12,10 @@ export interface SyncedClip {
   setIdle(idle: boolean): void;
 }
 
-// Beyond this drift a playing clip seeks; below it, small rate changes would
-// be invisible anyway.
 const PLAYING_DRIFT_TOLERANCE_SECONDS = 0.2;
 const PAUSED_DRIFT_TOLERANCE_SECONDS = 0.02;
 const HAVE_FUTURE_DATA = 3;
-// Above this rate browsers cannot decode every frame of every clip, so clips
-// stop playing and skim instead: each jumps to the clock whenever its last
-// jump has finished, and the clock never waits for them.
+/** Faster rates seek through paused clips without waiting for them to load. */
 export const MAXIMUM_CONTINUOUS_PLAYBACK_RATE = 4;
 
 function clipIsLoading(clip: SyncedClip): boolean {
@@ -160,34 +152,31 @@ export class RecordingClock {
     return nextTime;
   }
 
-  // Seconds into the clip, or null while the clock is outside it.
   private clipOffset(clip: SyncedClip): number | null {
     const offset = this.currentTime - clip.startTime;
     return offset >= 0 && offset < clip.durationSeconds ? offset : null;
   }
 
   private syncClips(mode: PlaybackMode): void {
+    const tolerance =
+      mode === "playing"
+        ? PLAYING_DRIFT_TOLERANCE_SECONDS * Math.max(1, this.playbackRate)
+        : PAUSED_DRIFT_TOLERANCE_SECONDS;
     for (const clip of this.clips) {
       const clipOffset = this.clipOffset(clip);
-      const offset =
-        clipOffset === null ? null : clipOffset + (clip.prerollSeconds ?? 0);
       const { video } = clip;
-      clip.setIdle(offset === null);
+      clip.setIdle(clipOffset === null);
       if (this.frame === null) return;
-      if (clip.failed || offset === null) {
+      if (clip.failed || clipOffset === null) {
         if (!video.paused) video.pause();
         continue;
       }
-      // Faster playback drifts further between frames before it shows.
-      const tolerance =
-        mode === "playing"
-          ? PLAYING_DRIFT_TOLERANCE_SECONDS * Math.max(1, this.playbackRate)
-          : PAUSED_DRIFT_TOLERANCE_SECONDS;
-      // A short keyframe prefix can fit inside the normal drift tolerance.
-      // It still belongs to the previous window and must never be replayed.
+      const visibleStart = clip.prerollSeconds ?? 0;
+      const offset = visibleStart + clipOffset;
+      // Decoder preroll must stay hidden even inside the drift tolerance.
       if (
         !video.seeking &&
-        (video.currentTime < (clip.prerollSeconds ?? 0) ||
+        (video.currentTime < visibleStart ||
           Math.abs(video.currentTime - offset) > tolerance)
       )
         video.currentTime = offset;
