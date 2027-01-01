@@ -1,5 +1,3 @@
-"""Exercise schema selection and native ROS 2 telemetry buffers via the public codec."""
-
 from struct import pack
 
 import pytest
@@ -86,20 +84,23 @@ def test_imu_mixed_byte_orders_preserve_scalar_and_covariance_rows() -> None:
     second = bytes(12) + pack(">I2s2x37d", 2, b"a\0", *range(37))
     columns = decode_telemetry(IMU, IMU_SCHEMA, [first, second])
     assert columns is not None
-    assert columns["orientation.w"] == (1, pack("=2d", -0.5, 3))
+    orientation = (1, pack("=2d", -0.5, 3))
+    covariance = (9, pack("=18d", *range(9), *range(28, 37)))
+    assert columns["orientation.w"] == orientation
     assert columns["angular_velocity.y"] == (1, pack("=2d", 3.5, 14))
     assert columns["linear_acceleration.z"] == (1, pack("=2d", 9.81, 27))
-    assert columns["linear_acceleration_covariance"] == (9, pack("=18d", *range(9), *range(28, 37)))
+    assert columns["linear_acceleration_covariance"] == covariance
     selected = decode_telemetry(
         IMU,
         IMU_SCHEMA,
         [first, second],
         numeric_fields=["linear_acceleration_covariance", "missing", "orientation.w"],
     )
-    assert selected == {
-        "orientation.w": columns["orientation.w"],
-        "linear_acceleration_covariance": columns["linear_acceleration_covariance"],
-    }
+    assert selected is not None
+    assert list(selected.items()) == [
+        ("orientation.w", orientation),
+        ("linear_acceleration_covariance", covariance),
+    ]
 
 
 def test_odometry_follows_nested_field_paths_after_both_frame_ids() -> None:

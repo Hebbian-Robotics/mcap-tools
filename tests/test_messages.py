@@ -1,6 +1,5 @@
-"""Standard decoders must understand messages crossing the Python/Rust boundary."""
-
 import pytest
+from foxglove_schemas_protobuf.CompressedVideo_pb2 import CompressedVideo as FoxgloveVideo
 from hebbian_mcap import (
     COMPRESSED_VIDEO_SCHEMA,
     COMPRESSED_VIDEO_SCHEMA_NAME,
@@ -15,6 +14,10 @@ from mcap.records import Schema
 from mcap_protobuf.decoder import DecoderFactory as ProtobufDecoderFactory
 from mcap_ros2.decoder import DecoderFactory as Ros2DecoderFactory
 from mcap_ros2.writer import serialize_dynamic
+
+encode_ros2_video = serialize_dynamic(
+    ROS2_COMPRESSED_VIDEO_SCHEMA_NAME, ROS2_COMPRESSED_VIDEO_SCHEMA.decode()
+)[ROS2_COMPRESSED_VIDEO_SCHEMA_NAME]
 
 
 def _protobuf_codec() -> CompressedVideoCodec:
@@ -53,7 +56,6 @@ def test_ros2_video_interoperates_with_the_standard_codec() -> None:
     schema = Schema(1, ROS2_COMPRESSED_VIDEO_SCHEMA, "ros2msg", ROS2_COMPRESSED_VIDEO_SCHEMA_NAME)
     decode = Ros2DecoderFactory().decoder_for("cdr", schema)
     assert decode is not None
-    encode = serialize_dynamic(schema.name, schema.data.decode())[schema.name]
     codec = _ros2_codec()
     reference = {
         "timestamp": {"sec": 3, "nanosec": 7},
@@ -61,7 +63,7 @@ def test_ros2_video_interoperates_with_the_standard_codec() -> None:
         "data": b"packet",
         "format": "h264",
     }
-    video = codec.decode(encode(reference))
+    video = codec.decode(encode_ros2_video(reference))
     assert video.timestamp_nanoseconds == 3_000_000_007
     assert (video.frame_id, video.data, video.format) == ("left", b"packet", "h264")
 
@@ -104,8 +106,7 @@ MSG: recorder_msgs/Empty
 """
 
 
-@pytest.mark.parametrize("replacement", [b"", b"1", b"12345", b"a much longer payload"])
-def test_fields_added_by_a_recorder_survive_a_payload_replacement(replacement: bytes) -> None:
+def test_fields_added_by_a_recorder_survive_a_payload_replacement() -> None:
     recorded = {
         "count": 77,
         "names": ["abc", "1234"],
@@ -136,8 +137,10 @@ def test_fields_added_by_a_recorder_survive_a_payload_replacement(replacement: b
     assert video.timestamp_nanoseconds == 3_000_000_007
     assert (video.frame_id, video.data, video.format) == ("left", b"old", "h264")
 
-    # The standard encoder is the reference for how the rewritten message must be laid out.
-    assert codec.replace_data(original, replacement) == encode({**recorded, "data": replacement})
+    for replacement in (b"", b"1", b"12345", b"a much longer payload"):
+        assert codec.replace_data(original, replacement) == encode(
+            {**recorded, "data": replacement}
+        )
 
 
 @pytest.mark.parametrize(
@@ -157,29 +160,13 @@ def test_undecodable_video_messages_are_rejected(
         codec.replace_data(message, b"new")
 
 
-@pytest.mark.parametrize(
-    ("message_encoding", "schema_encoding", "schema_name", "schema_data", "error_pattern"),
-    [
-        ("json", "jsonschema", COMPRESSED_VIDEO_SCHEMA_NAME, b"{}", "unsupported message encoding"),
-        (
-            "cdr",
-            "ros2idl",
-            ROS2_COMPRESSED_VIDEO_SCHEMA_NAME,
-            ROS2_COMPRESSED_VIDEO_SCHEMA,
-            "needs a ros2msg schema",
-        ),
-        ("cdr", "ros2msg", "sensor_msgs/msg/JointState", JOINT_STATE_SCHEMA, "has no .* data"),
-    ],
-)
-def test_channels_that_cannot_carry_compressed_video_are_rejected(
-    message_encoding: str,
-    schema_encoding: str,
-    schema_name: str,
-    schema_data: bytes,
-    error_pattern: str,
-) -> None:
-    with pytest.raises(ValueError, match=error_pattern):
-        CompressedVideoCodec(message_encoding, schema_encoding, schema_name, schema_data)
+def test_unsupported_video_encodings_are_rejected() -> None:
+    with pytest.raises(ValueError, match="unsupported message encoding"):
+        CompressedVideoCodec("json", "jsonschema", COMPRESSED_VIDEO_SCHEMA_NAME, b"{}")
+    with pytest.raises(ValueError, match="needs a ros2msg schema"):
+        CompressedVideoCodec(
+            "cdr", "ros2idl", ROS2_COMPRESSED_VIDEO_SCHEMA_NAME, ROS2_COMPRESSED_VIDEO_SCHEMA
+        )
 
 
 @pytest.mark.parametrize(
@@ -187,6 +174,7 @@ def test_channels_that_cannot_carry_compressed_video_are_rejected(
     [
         (b"uint8[] data\nstring format\nother_msgs/Missing value\n", "no definition"),
         (b"uint8[] data\nstring format\nVideo[] children\n", "contains itself"),
+        (b"string format\n", "has no .* data"),
         (b"bool[] data\nstring format\n", "has no .* data"),
         (b"uint8[<=oops] data\nstring format\n", "malformed array bound"),
         (b"uint8[] data\nstring format\nstring data\n", "duplicate field"),
@@ -200,8 +188,15 @@ def test_invalid_video_field_definitions_are_rejected(
         CompressedVideoCodec("cdr", "ros2msg", "example_msgs/msg/Video", schema_data)
 
 
+def test_cdr_replacement_updates_trailing_padding_for_the_new_payload_length() -> None:
+    codec = CompressedVideoCodec("cdr", "ros2msg", "custom/Video", b"string format\nuint8[] data\n")
+    original = bytes.fromhex("00010003 05000000 6832363400000000 01000000 78000000")
+    expected = bytes.fromhex("00010002 05000000 6832363400000000 02000000 797a0000")
+    assert codec.replace_data(original, b"yz") == expected
+
+
 def test_cdr_video_rejects_an_unterminated_format() -> None:
-    encoded = encode_compressed_video(0, "front", b"frame", "h264", "cdr")
+    encoded = encode_ros2_video({"frame_id": "front", "data": b"frame", "format": "h264"})
     with pytest.raises(ValueError, match="invalid NUL terminator"):
         _ros2_codec().decode(encoded[:-1] + b"!")
 
@@ -261,19 +256,24 @@ def test_joint_state_rejects_inputs_that_would_corrupt_the_message(
 def test_video_inspection_repairs_only_a_missing_picture_delimiter(encoding: str) -> None:
     codec = _protobuf_codec() if encoding == "protobuf" else _ros2_codec()
     picture = b"\x00\x00\x01\x67sps\x00\x00\x01\x68pps\x00\x00\x01\x65\xb0"
-    message = encode_compressed_video(123, "front", picture, "h264", encoding)
-    # A recorder-specific protobuf extension may itself contain an Annex B delimiter.
-    if encoding == "protobuf":
-        message += b"\x4a\x04\x00\x00\x01\x09"
-    inspected = codec.inspect_h264(message)
+    delimiter = b"\x00\x00\x00\x01\x09\xf0"
+
+    def encode(payload: bytes) -> bytes:
+        if encoding == "protobuf":
+            video = FoxgloveVideo(frame_id="front", data=payload, format="h264")
+            video.timestamp.nanos = 123
+            extension_with_delimiter = b"\x4a\x04\x00\x00\x01\x09"
+            return video.SerializeToString() + extension_with_delimiter
+        return encode_ros2_video(
+            {"timestamp": {"nanosec": 123}, "frame_id": "front", "data": payload, "format": "h264"}
+        )
+
+    inspected = codec.inspect_h264(encode(picture))
     assert inspected.is_keyframe
     assert inspected.has_parameter_sets
     assert inspected.reorder_depth == 0
     repaired = inspected.repaired_message
-    assert repaired is not None
-    assert codec.replace_data(repaired, picture) == message
+    assert repaired == encode(delimiter + picture)
     assert codec.inspect_h264(repaired).repaired_message is None
     with pytest.raises(ValueError, match="2 access units"):
-        codec.inspect_h264(
-            codec.replace_data(repaired, b"\x00\x00\x01\x09\xf0" + codec.decode(repaired).data)
-        )
+        codec.inspect_h264(encode(delimiter + delimiter + picture))
