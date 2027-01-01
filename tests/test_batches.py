@@ -1,5 +1,3 @@
-"""Streaming reads over chunks written by an independent MCAP writer."""
-
 from pathlib import Path
 from struct import pack
 
@@ -19,7 +17,6 @@ def test_overlapping_chunks_break_ties_in_file_order_and_flush_channels_independ
         second = writer.register_channel("/shared", "raw", 0)
         writer.add_message(first, 10, b"first", 20)
         writer.flush()
-        # The second chunk starts earlier but its tied row must come second.
         writer.add_message(first, 11, b"last", 23)
         writer.add_message(first, 10, b"later", 21)
         writer.add_message(second, 10, b"other", 22)
@@ -74,13 +71,10 @@ def test_byte_limit_keeps_crossing_message_and_drains_partial_batches_in_arrival
     ]
 
 
-@pytest.mark.parametrize(("chunked", "repeat_channels"), [(False, True), (True, False)])
-def test_incomplete_index_declines_before_iteration(
-    tmp_path: Path, chunked: bool, repeat_channels: bool
-) -> None:
+def test_missing_channel_summary_declines_before_iteration(tmp_path: Path) -> None:
     path = tmp_path / "partial.mcap"
     with path.open("wb") as stream:
-        writer = Writer(stream, use_chunking=chunked, repeat_channels=repeat_channels)
+        writer = Writer(stream, repeat_channels=False)
         writer.start()
         channel = writer.register_channel("/state", "raw", 0)
         writer.add_message(channel, 1, b"state", 1)

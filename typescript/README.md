@@ -1,7 +1,6 @@
 # Browser playback
 
 Small TypeScript modules for browser applications reading recorded robot data.
-No React, RUA, LiveKit or native extension is required.
 
 Install the browser package from a pinned Git revision. The example imports
 the MCAP reader directly, so include `@mcap/core` in your dependencies.

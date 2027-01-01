@@ -1,11 +1,7 @@
 # Publish Python releases
 
-The `publish.yml` workflow builds ABI3 wheels for CPython 3.12+: Linux
-(glibc 2.17+, x86_64/aarch64), macOS (x86_64/aarch64) and Windows (x86_64).
-The release job cross-compiles the Intel macOS wheel on Apple Silicon and
-smoke-tests the native wheel on each build platform. For macOS test
-coverage on pushes, pull requests and manual runs, see
-[CI scope and caching](../CONTRIBUTING.md#ci-scope-and-caching).
+See the [publish workflow](../.github/workflows/publish.yml) for wheel targets
+and the [validation workflow](../.github/workflows/ci.yml) for test coverage.
 
 ## Configure publishing
 

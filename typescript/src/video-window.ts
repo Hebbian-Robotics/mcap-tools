@@ -30,9 +30,10 @@ export type VideoMessages = (
   signal?: AbortSignal,
 ) => AsyncIterable<{ topic: string; logTime: bigint; data: Uint8Array }>;
 
-// A damaged stream without an independent frame must not retain the whole
-// recording when the user seeks near the end.
-const MAX_PREROLL_BYTES = 64 * 1024 * 1024;
+const MAX_PREROLL_MIB = 64;
+const MAX_PREROLL_BYTES = MAX_PREROLL_MIB * 1024 * 1024;
+const INITIAL_LOOKBACK_NANOSECONDS = 2_000_000_000n;
+
 type Track = {
   segment: VideoSegment;
   packets: VideoPacket[];
@@ -42,6 +43,11 @@ type Track = {
 
 function asError(error: unknown) {
   return error instanceof Error ? error : new Error(String(error));
+}
+
+function keyframeAtOrBefore(target: bigint) {
+  return (packet: VideoPacket) =>
+    packet.logTimeNanoseconds <= target && isRandomAccessPacket(packet.data);
 }
 
 function addPacket(
@@ -60,7 +66,9 @@ function addPacket(
     if (message.logTime < startingAt) {
       track.prerollBytes += message.data.byteLength;
       if (track.prerollBytes > MAX_PREROLL_BYTES)
-        throw new Error("Video keyframe search exceeded 64 MiB");
+        throw new Error(
+          `Video keyframe search exceeded ${MAX_PREROLL_MIB} MiB`,
+        );
     }
     track.packets.push({
       logTimeNanoseconds: message.logTime,
@@ -86,8 +94,7 @@ export async function readVideoWindow(
   signal?.throwIfAborted();
   if (startingAt >= endingBefore)
     throw new RangeError("A video window must have positive duration");
-  const tracks: Track[] = [];
-  const ids = new Set<string>();
+  const tracks = new Map<string, Track>();
   for (const segment of segments) {
     if (
       segment.startNanoseconds >= endingBefore ||
@@ -95,15 +102,12 @@ export async function readVideoWindow(
         startingAt
     )
       continue;
-    if (ids.has(segment.id)) throw new Error("Duplicate video segment ID");
-    ids.add(segment.id);
-    tracks.push({ segment, packets: [], prerollBytes: 0 });
+    if (tracks.has(segment.id)) throw new Error("Duplicate video segment ID");
+    tracks.set(segment.id, { segment, packets: [], prerollBytes: 0 });
   }
-  let missing = tracks;
+  let missing = [...tracks.values()];
   let end = endingBefore;
-  // Most cameras insert a keyframe every second. For slow or interrupted
-  // streams, extend the search without re-reading any message interval.
-  let lookback = 2_000_000_000n;
+  let lookback = INITIAL_LOOKBACK_NANOSECONDS;
   while (missing.length) {
     const byTopic = new Map<string, Track[]>();
     let earliest = startingAt;
@@ -131,17 +135,13 @@ export async function readVideoWindow(
     signal?.throwIfAborted();
     missing = missing.filter((track) => {
       if (track.error || track.segment.startNanoseconds >= start) return false;
-      return !track.packets.some(
-        (packet) =>
-          packet.logTimeNanoseconds <= startingAt &&
-          isRandomAccessPacket(packet.data),
-      );
+      return !track.packets.some(keyframeAtOrBefore(startingAt));
     });
     end = start;
     lookback *= 2n;
   }
   const windows = new Map<string, VideoWindow | Error>();
-  for (const { segment, packets, error } of tracks) {
+  for (const { segment, packets, error } of tracks.values()) {
     signal?.throwIfAborted();
     try {
       if (error) throw error;
@@ -152,11 +152,7 @@ export async function readVideoWindow(
         segment.startNanoseconds > startingAt
           ? segment.startNanoseconds
           : startingAt;
-      const first = packets.findLastIndex(
-        (packet) =>
-          packet.logTimeNanoseconds <= target &&
-          isRandomAccessPacket(packet.data),
-      );
+      const first = packets.findLastIndex(keyframeAtOrBefore(target));
       const keyframe = packets[first];
       if (!keyframe)
         throw new Error(

@@ -6,18 +6,18 @@
 Read indexed MCAP batches, write separate chunk groups for video and telemetry,
 encode and decode ROS 2/Foxglove messages, and export camera topics from MCAP to MP4.
 The Rust core handles grouped writing, time-windowed reading and frame timing.
-Python calls it through PyO3 and uses PyAV to produce MP4 files. Maintained by Hebbian Robotics; this is an independent Foxglove-compatible
-project, not an official Foxglove product.
+Python calls it through PyO3 and uses PyAV to produce MP4 files.
+Hebbian Robotics maintains this independent Foxglove-compatible project.
 
 ## Install
 
 ```sh
-uv add 'hebbian-mcap==0.2.3'
+uv add hebbian-mcap
 ```
 
 Prebuilt CPython 3.12+ wheels support Linux (glibc 2.17+, x86_64/aarch64),
 macOS (x86_64/aarch64) and Windows (x86_64), without a Rust installation.
-Source builds require Rust 1.98+. The Rust crate is available through a pinned
+Source builds require Rust. The Rust crate is available through a pinned
 Git dependency and is not published to crates.io; see the
 [Rust crate guide](https://github.com/Hebbian-Robotics/mcap-tools/blob/main/crates/mcap-tools/README.md).
 
@@ -114,7 +114,7 @@ through the channel's schema, so fields a recorder added are preserved. See
 Install the video extra, then select a camera topic:
 
 ```sh
-uv add 'hebbian-mcap[video]==0.2.3'
+uv add 'hebbian-mcap[video]'
 mcap-export recording.mcap front.mp4 --topic /cameras/front/video
 ```
 

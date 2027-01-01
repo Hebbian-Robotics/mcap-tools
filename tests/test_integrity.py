@@ -1,10 +1,8 @@
-"""Verify indexed message streams written by an independent MCAP writer."""
-
 from pathlib import Path
 from struct import pack_into
 
 import pytest
-from hebbian_mcap import open_batches, verify_integrity
+from hebbian_mcap import open_batches, open_timestamp_index, verify_integrity
 from mcap.reader import make_reader
 from mcap.records import ChunkIndex
 from mcap.writer import CompressionType, Writer
@@ -27,7 +25,9 @@ def _write_chunks(path: Path, compression: CompressionType, *, crcs: bool = True
         return summary.chunk_indexes[-1]
 
 
-@pytest.mark.parametrize("compression", list(CompressionType))
+@pytest.mark.parametrize(
+    "compression", [CompressionType.NONE, CompressionType.LZ4, CompressionType.ZSTD]
+)
 def test_checks_the_original_crc_even_on_the_last_channel(
     tmp_path: Path, compression: CompressionType
 ) -> None:
@@ -36,8 +36,8 @@ def test_checks_the_original_crc_even_on_the_last_channel(
     verify_integrity(path)
 
     contents = bytearray(path.read_bytes())
-    # The record prefix, start time, end time and uncompressed size precede the CRC.
-    contents[last.chunk_start_offset + 9 + 3 * 8] ^= 1
+    crc_offset = last.chunk_start_offset + 9 + 3 * 8
+    contents[crc_offset] ^= 1
     path.write_bytes(contents)
     with pytest.raises(ValueError, match="CRC"):
         verify_integrity(path)
@@ -96,7 +96,6 @@ def test_malformed_record_in_a_chunk_without_crc_is_still_rejected(tmp_path: Pat
     path = tmp_path / "truncated.mcap"
     last = _write_chunks(path, CompressionType.NONE, crcs=False)
     contents = bytearray(path.read_bytes())
-    # Only the message length is damaged. Its payload now extends beyond the chunk.
     message_start = last.chunk_start_offset + last.chunk_length - last.compressed_size
     pack_into("<Q", contents, message_start + 1, last.uncompressed_size)
     path.write_bytes(contents)
@@ -112,6 +111,8 @@ def test_unindexed_messages_require_a_sequential_reader(tmp_path: Path) -> None:
         channel = writer.register_channel("/state", "json", 0)
         writer.add_message(channel, 1, b"{}", 1)
         writer.finish()
+    assert open_batches(path) is None
+    assert open_timestamp_index(path) is None
     with pytest.raises(NotImplementedError, match="indexed"):
         verify_integrity(path)
 

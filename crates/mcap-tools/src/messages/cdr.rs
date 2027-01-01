@@ -3,6 +3,7 @@
 use super::MessageError;
 
 const LITTLE_ENDIAN_HEADER: [u8; 4] = [0, 1, 0, 0];
+const TRAILING_PADDING_MASK: u8 = 0b11;
 const TRUNCATED: MessageError = MessageError::Cdr("field extends past the end of the message");
 const LENGTH_OUT_OF_RANGE: MessageError =
     MessageError::OutOfRange("field exceeds CDR length range");
@@ -20,7 +21,6 @@ impl CdrWriter {
         }
     }
 
-    /// A writer that keeps the header and byte order of the message `reader` reads.
     pub(crate) fn matching(reader: &CdrReader<'_>) -> Self {
         Self {
             bytes: reader.header.to_vec(),
@@ -28,14 +28,21 @@ impl CdrWriter {
         }
     }
 
-    pub(crate) fn into_bytes(self) -> Vec<u8> {
+    pub(crate) fn into_bytes(mut self) -> Vec<u8> {
+        if self.bytes[3] & TRAILING_PADDING_MASK != 0 {
+            let padding = self.align(4);
+            self.bytes[3] = (self.bytes[3] & !TRAILING_PADDING_MASK) | padding;
+        }
         self.bytes
     }
 
-    fn align(&mut self, size: usize) {
+    fn align(&mut self, size: usize) -> u8 {
+        let mut padding = 0;
         while !(self.bytes.len() - 4).is_multiple_of(size) {
             self.bytes.push(0);
+            padding += 1;
         }
+        padding
     }
 
     /// Append bytes already in this writer's byte order.
@@ -119,6 +126,13 @@ impl<'message> CdrReader<'message> {
         })
     }
 
+    pub(crate) fn after_ros_header(message: &'message [u8]) -> Result<Self, MessageError> {
+        let mut reader = Self::new(message)?;
+        reader.take(size_of::<i32>() + size_of::<u32>())?;
+        reader.read_string()?;
+        Ok(reader)
+    }
+
     pub(crate) fn remaining(&self) -> usize {
         self.body.len().saturating_sub(self.position)
     }
@@ -128,8 +142,7 @@ impl<'message> CdrReader<'message> {
     }
 
     pub(crate) fn finish(self) -> Result<(), MessageError> {
-        // The low two bits of the encapsulation options count trailing padding.
-        if self.remaining() != usize::from(self.header[3] & 3) {
+        if self.remaining() != usize::from(self.header[3] & TRAILING_PADDING_MASK) {
             return Err(MessageError::Cdr(
                 "unexpected bytes or missing padding after the message",
             ));
@@ -207,10 +220,6 @@ pub(crate) fn append_native_doubles(values: &mut Vec<u8>, bytes: &[u8], swap_byt
 
 /// The text of a stored CDR string. Serializers differ on whether an empty
 /// string stores its terminator.
-pub(crate) fn string_text(stored: &[u8]) -> Result<String, MessageError> {
-    borrowed_string_text(stored).map(str::to_owned)
-}
-
 fn borrowed_string_text(stored: &[u8]) -> Result<&str, MessageError> {
     let text = match stored {
         [] => stored,

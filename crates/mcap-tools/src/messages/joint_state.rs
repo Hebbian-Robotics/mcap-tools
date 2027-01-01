@@ -1,5 +1,4 @@
-//! `sensor_msgs/msg/JointState` as ROS 2 CDR, so Foxglove's 3D and plot panels and
-//! Rerun read an arm's joints from the recording without any setup.
+//! ROS 2 `sensor_msgs/msg/JointState` CDR encoding and numeric column decoding.
 
 use super::{
     MessageError,
@@ -123,10 +122,8 @@ impl JointStateBatch {
 
     /// Append one standard CDR message. On error all three columns are unchanged.
     pub fn push(&mut self, payload: &[u8]) -> Result<(), MessageError> {
-        let mut reader = CdrReader::new(payload)?;
+        let mut reader = CdrReader::after_ros_header(payload)?;
         let swap_bytes = reader.needs_byte_swap();
-        reader.take(8)?; // Header.stamp (int32 sec, uint32 nanosec)
-        reader.read_string()?; // Header.frame_id
         let name_count = reader.read_u32()?;
         for _ in 0..name_count {
             reader.read_string()?;
@@ -136,7 +133,6 @@ impl JointStateBatch {
         let effort = reader.read_doubles()?;
         reader.finish()?;
 
-        // Only reserve space after the entire payload has been bounds-checked.
         let position_end = self.position.reserve_row(position)?;
         let velocity_end = self.velocity.reserve_row(velocity)?;
         let effort_end = self.effort.reserve_row(effort)?;
@@ -159,7 +155,8 @@ pub fn encode(
     efforts: &[f64],
 ) -> std::io::Result<Vec<u8>> {
     let invalid_input = |message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
-    let seconds = i32::try_from(timestamp_nanoseconds / 1_000_000_000)
+    let timestamp = std::time::Duration::from_nanos(timestamp_nanoseconds);
+    let seconds = i32::try_from(timestamp.as_secs())
         .map_err(|_| invalid_input("JointState timestamp exceeds ROS 2 signed seconds range"))?;
     if names.len() != positions.len() {
         return Err(invalid_input(
@@ -175,11 +172,9 @@ pub fn encode(
         ));
     }
     let cdr_error = |error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error);
-    let nanoseconds = u32::try_from(timestamp_nanoseconds % 1_000_000_000)
-        .map_err(|_| invalid_input("JointState timestamp exceeds ROS 2 nanoseconds range"))?;
     let mut cdr = CdrWriter::new();
     cdr.write_i32(seconds);
-    cdr.write_u32(nanoseconds);
+    cdr.write_u32(timestamp.subsec_nanos());
     cdr.write_string(frame_id).map_err(cdr_error)?;
     cdr.write_length(names.len()).map_err(cdr_error)?;
     for name in names {

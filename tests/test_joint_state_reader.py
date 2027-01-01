@@ -106,9 +106,9 @@ def test_malformed_cdr_is_still_available_for_raw_reads(tmp_path: Path) -> None:
 
     channel = read_joint_state_channel(str(recording), selected)
     assert channel is not None
-    assert channel.raw() == [valid, truncated]
     with pytest.raises(ValueError, match=r"message 1: .*CDR"):
         channel.decode()
+    assert channel.raw() == [valid, truncated]
 
 
 def test_joint_state_reader_honors_chunk_limit_before_decoding(tmp_path: Path) -> None:
@@ -143,7 +143,6 @@ def test_contradictory_channel_index_cannot_hide_selected_messages(tmp_path: Pat
         writer.add_message(other, 2, encode_cdr({"name": ["wrist"]}), 2)
         writer.finish()
 
-    # Both chunks now claim the one message on /other. The records are intact.
     with recording.open("rb") as stream:
         summary = make_reader(stream).get_summary()
         assert summary is not None
@@ -153,7 +152,11 @@ def test_contradictory_channel_index_cannot_hide_selected_messages(tmp_path: Pat
     chunk.message_index_offsets[other] = chunk.message_index_offsets.pop(selected)
     damaged = RecordBuilder()
     chunk.write(damaged)
-    recording.write_bytes(recording.read_bytes().replace(original.end(), damaged.end(), 1))
+    content = recording.read_bytes()
+    original_index = original.end()
+    with recording.open("r+b") as output:
+        output.seek(content.index(original_index))
+        output.write(damaged.end())
 
     batches = open_batches(recording, topics=["/joint"], validate_crcs=True)
     assert batches is not None

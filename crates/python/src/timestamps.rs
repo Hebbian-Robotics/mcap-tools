@@ -12,7 +12,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 #[pyfunction]
 fn open_timestamp_index(python: Python<'_>, path: PathBuf) -> PyResult<Option<TimestampIndex>> {
     python.detach(move || {
-        let recording = optional_index(Recording::open(path, 256 << 20))?;
+        let recording = optional_index(Recording::open(path, crate::INDEXED_READ_LIMIT_BYTES))?;
         Ok(recording
             .and_then(Recording::timestamp_index)
             .map(|index| TimestampIndex(Mutex::new(index))))

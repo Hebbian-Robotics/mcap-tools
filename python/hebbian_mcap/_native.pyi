@@ -1,7 +1,7 @@
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from types import TracebackType
-from typing import IO, Literal, Self, final, overload
+from typing import IO, Literal, Never, Self, final, overload
 
 from ._writer import ChannelId, SchemaId
 
@@ -25,10 +25,10 @@ def open_batches(
     topics: list[str] | None = None,
     start_ns: int | None = None,
     end_ns: int | None = None,
-    max_messages: int = 1024,
-    max_bytes: int = 33554432,
+    max_messages: int = ...,
+    max_bytes: int = ...,
     validate_crcs: bool = False,
-    maximum_chunk_bytes: int = 268435456,
+    maximum_chunk_bytes: int = ...,
 ) -> BatchReader | None: ...
 @overload
 def decode_telemetry(
@@ -143,9 +143,13 @@ def encode_joint_state(
     frame_id: str,
     names: list[str],
     positions: list[float],
-    velocities: list[float] = [],
-    efforts: list[float] = [],
+    velocities: list[float] = ...,
+    efforts: list[float] = ...,
 ) -> bytes: ...
+
+@final
+class PictureCodingSnapshot:
+    def __new__(cls, state: Never, /) -> Self: ...
 
 class NativePictureCodingScanner:
     def __init__(
@@ -154,8 +158,11 @@ class NativePictureCodingScanner:
         b_picture_count: int = 0,
         reorder_depth: int = 0,
         trailing_b_pictures: int = 0,
-        preceding_b_run: int = 0,
+        preceding_b_run: int | None = None,
     ) -> None: ...
+    def snapshot(self) -> PictureCodingSnapshot: ...
+    @staticmethod
+    def from_snapshot(snapshot: PictureCodingSnapshot) -> NativePictureCodingScanner: ...
     def update(self, access_unit: bytes) -> None: ...
     def result(self) -> tuple[int, int, int, int]: ...
 
@@ -165,12 +172,18 @@ def count_h264_pictures(stream: bytes) -> int: ...
 VIDEO_TICKS_PER_SECOND: int
 MAXIMUM_VIDEO_INTERVAL_TICKS: int
 
+@final
 class InspectedPicture:
-    data: bytes
-    coding: tuple[int, int, int, int]
-    is_keyframe: bool
-    sequence_parameters: bytes | None
-    picture_parameters: bytes | None
+    @property
+    def data(self) -> bytes: ...
+    @property
+    def coding(self) -> tuple[int, int, int, int]: ...
+    @property
+    def is_keyframe(self) -> bool: ...
+    @property
+    def sequence_parameters(self) -> bytes | None: ...
+    @property
+    def picture_parameters(self) -> bytes | None: ...
 
 class NativeFrameClock:
     def __init__(self, start_ns: int, maximum_duration_ns: int) -> None: ...
@@ -243,6 +256,6 @@ def read_joint_state_channel(
     *,
     start_ns: int = 0,
     end_ns: int | None = None,
-    maximum_chunk_bytes: int = 268435456,
+    maximum_chunk_bytes: int = ...,
 ) -> JointStateChannel | None: ...
 def decode_joint_states(payloads: list[bytes]) -> JointStateBatch: ...

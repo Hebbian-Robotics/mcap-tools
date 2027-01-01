@@ -2,8 +2,6 @@ import type { IReadable, McapIndexedReader } from "@mcap/core";
 import ky, { HTTPError } from "ky";
 import { LRUCache } from "lru-cache";
 
-// WHY: An indexed recording can interleave thousands of small chunks with
-// their message indexes. Keep nearby reads local across telemetry and video.
 const PAGE_BYTES = 4n * 1024n * 1024n;
 const MAX_PAGES = 32;
 const SPARSE_WINDOW = 8;
@@ -93,11 +91,7 @@ type ChunkRange = { start: bigint; end: bigint; next?: ChunkRange };
 
 class SparseRanges extends Map<bigint, ChunkRange> {}
 
-/**
- * Pass as readOptions to reader.readMessages({ topics, readOptions }) for a
- * forward scan of sparse topics. The MCAP reader still selects and decodes
- * messages. This hint only schedules the underlying HTTP reads.
- */
+/** Pass as `readOptions` to `reader.readMessages` for a forward scan of these topics. */
 export function sparseChunkReads(
   reader: Pick<
     McapIndexedReader,
@@ -122,7 +116,6 @@ export function sparseChunkReads(
       if (offset < firstIndex) firstIndex = offset;
     }
     if (!selected || firstIndex !== start + chunkLength) continue;
-    // Adjacent selected chunks can share a request without reading any gaps.
     if (current?.end === start && end - current.start <= PAGE_BYTES) {
       current.end = end;
     } else {
@@ -189,7 +182,6 @@ export function httpRangeReadable(url: string): IReadable {
 
   async function readSparse(range: ChunkRange, fileLength: bigint) {
     const key = `${range.start}-${range.end}`;
-    // An overlapping scan may have filled every slot with other ranges.
     while (!chunks.has(key) && active.size >= SPARSE_WINDOW)
       await Promise.race(active).catch(() => {});
     const requested = fetchChunk(range, fileLength);
@@ -246,8 +238,6 @@ export function httpRangeReadable(url: string): IReadable {
         start < end;
         start += PAGE_BYTES
       ) {
-        // Let shared requests finish, but stop a superseded seek from
-        // scheduling additional page loads.
         signal?.throwIfAborted();
         const page = await pages.forceFetch(start);
         signal?.throwIfAborted();

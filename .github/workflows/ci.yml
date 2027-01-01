@@ -204,7 +204,7 @@ jobs:
             smoke_environment="$RUNNER_TEMP/mcap-smoke-$python_version"
             uv venv --python "$python_version" "$smoke_environment"
             uv pip install --python "$smoke_environment" --only-binary :all: dist/*.whl
-            uv run --no-project --python "$smoke_environment" python -c 'from importlib.util import find_spec; assert find_spec("av") is None and find_spec("numpy") is None; from io import BytesIO; from hebbian_mcap import GroupedMcapWriter; stream = BytesIO(); writer = GroupedMcapWriter(stream); writer.finish(); assert stream.getvalue().endswith(b"MCAP0\r\n")'
+            uv run --no-project --python "$smoke_environment" python scripts/smoke_wheel.py
           done
       - name: Python static checks
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' && steps.wheel.outcome == 'success' }}

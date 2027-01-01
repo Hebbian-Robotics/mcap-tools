@@ -55,6 +55,25 @@ enum ReadState<T> {
     Failed,
 }
 
+impl<Cursor> ReadState<Box<Cursor>> {
+    fn next<Item>(
+        &mut self,
+        read: impl FnOnce(&mut Cursor) -> Result<Option<Item>>,
+    ) -> Result<Option<Item>> {
+        let result = match self {
+            Self::Reading(cursor) => read(cursor),
+            Self::Exhausted => return Ok(None),
+            Self::Failed => return Err(ReadError::Failed),
+        };
+        match &result {
+            Ok(Some(_)) => {}
+            Ok(None) => *self = Self::Exhausted,
+            Err(_) => *self = Self::Failed,
+        }
+        result
+    }
+}
+
 pub struct Recording {
     file: BufReader<File>,
     length: u64,
@@ -90,7 +109,6 @@ fn summary(file: &mut BufReader<File>, length: u64, limit: usize) -> Result<Summ
     ))
 }
 
-// Validate the record envelope before allocating. MCAP parses the body itself.
 fn envelope(source: &mut impl Read, remaining: u64, limit: usize) -> Result<(u8, usize)> {
     let mut opcode = [0];
     let mut length = [0; 8];
@@ -128,8 +146,6 @@ fn visit_chunk_records(
     Ok(())
 }
 
-// Reuse both allocations across independent chunks, including in a pure
-// integrity scan where no payload outlives its chunk.
 #[derive(Default)]
 struct ChunkBuffers {
     record: Vec<u8>,
@@ -429,17 +445,7 @@ impl ChannelReader {
     /// Return the next message, or `None` at the end of the selected range.
     /// An error may leave a partially read chunk. Discard it and fail every retry.
     pub fn next_message(&mut self) -> Result<Option<(MessageHeader, Vec<u8>)>> {
-        let result = match &mut self.0 {
-            ReadState::Reading(cursor) => cursor.read_next(),
-            ReadState::Exhausted => return Ok(None),
-            ReadState::Failed => return Err(ReadError::Failed),
-        };
-        match &result {
-            Ok(Some(_)) => {}
-            Ok(None) => self.0 = ReadState::Exhausted,
-            Err(_) => self.0 = ReadState::Failed,
-        }
-        result
+        self.0.next(ChannelCursor::read_next)
     }
 }
 

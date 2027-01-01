@@ -160,9 +160,7 @@ impl TelemetryBatch {
         &mut self,
         payload: &'row [u8],
     ) -> Result<Option<&'row str>, MessageError> {
-        let mut reader = CdrReader::new(payload)?;
-        reader.take(8)?; // Header.stamp
-        reader.read_string()?; // Header.frame_id
+        let mut reader = CdrReader::after_ros_header(payload)?;
         let child_frame_id = self
             .has_child_frame
             .then(|| reader.read_string())

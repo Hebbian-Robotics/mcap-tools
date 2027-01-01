@@ -12,7 +12,7 @@ use std::{
 
 const MAX_INDEX_BYTES: usize = 1 << 20;
 const MAX_TIMESTAMPS: usize = (32 << 20) / size_of::<u64>();
-const MIN_MESSAGE_BYTES: u64 = 9 + 2 + 4 + 8 + 8;
+const MIN_MESSAGE_BYTES: u64 = crate::MESSAGE_RECORD_OVERHEAD as u64;
 
 fn record_length(chunk: &ChunkIndex, offset: u64) -> Option<usize> {
     // The complete index area and all offsets were checked when opening.
@@ -72,7 +72,6 @@ impl Recording {
         self.validate_chunk_indexes()?;
         let mut offsets = HashSet::new();
         for chunk in &self.summary.chunk_indexes {
-            // validate_chunk_indexes checked both sums against the file length.
             let start = chunk.chunk_start_offset + chunk.chunk_length;
             let range = start..start + chunk.message_index_length;
             offsets.clear();

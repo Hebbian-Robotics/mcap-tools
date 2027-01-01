@@ -1,5 +1,3 @@
-"""Timestamp indexes serve independent channels without decompressing payloads."""
-
 from pathlib import Path
 from struct import pack
 
@@ -42,7 +40,7 @@ def test_timestamp_index_orders_each_channel_without_reading_chunks(tmp_path: Pa
     ("relative_offset", "replacement"),
     [
         pytest.param(1, pack("<Q", 55), id="wrong-record-size"),
-        pytest.param(11, pack("<I", 47), id="partial-pair"),
+        pytest.param(11, pack("<I", 47), id="wrong-array-length"),
         pytest.param(15, pack("<Q", 15), id="wrong-minimum"),
         pytest.param(39, pack("<Q", 0), id="overlapping-messages"),
     ],

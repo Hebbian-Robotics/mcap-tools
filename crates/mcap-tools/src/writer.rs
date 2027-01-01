@@ -53,18 +53,18 @@ impl PendingChunk {
     }
 }
 
-// Opcode, record length, channel ID, sequence, log time, and publish time.
-const MESSAGE_RECORD_OVERHEAD: usize = 1 + 8 + 2 + 4 + 8 + 8;
+struct RegisteredChannel {
+    group_index: usize,
+    topic: String,
+}
 
-// Buffering decisions depend only on submitted records, configuration and the
-// timestamp supplied by the writer. The writer owns flushing to the archive.
 struct ChunkBuffers {
     default_chunk_target: NonZeroUsize,
     chunk_targets_by_group: BTreeMap<String, NonZeroUsize>,
     max_chunk_age: Option<Duration>,
     groups: Vec<PendingGroup>,
     group_by_name: BTreeMap<String, usize>,
-    group_by_channel: BTreeMap<u16, usize>,
+    channels: BTreeMap<u16, RegisteredChannel>,
 }
 
 impl ChunkBuffers {
@@ -87,15 +87,15 @@ impl ChunkBuffers {
             max_chunk_age,
             groups: Vec::new(),
             group_by_name: BTreeMap::new(),
-            group_by_channel: BTreeMap::new(),
+            channels: BTreeMap::new(),
         })
     }
 
     fn next_channel_id(&self) -> McapResult<u16> {
-        u16::try_from(self.group_by_channel.len() + 1).map_err(|_| McapError::TooManyChannels)
+        u16::try_from(self.channels.len() + 1).map_err(|_| McapError::TooManyChannels)
     }
 
-    fn register_channel(&mut self, channel_id: u16, group: &str) {
+    fn register_channel(&mut self, channel_id: u16, topic: &str, group: &str) {
         let group_index = if let Some(&index) = self.group_by_name.get(group) {
             index
         } else {
@@ -111,7 +111,22 @@ impl ChunkBuffers {
             self.group_by_name.insert(group.to_owned(), index);
             index
         };
-        self.group_by_channel.insert(channel_id, group_index);
+        self.channels.insert(
+            channel_id,
+            RegisteredChannel {
+                group_index,
+                topic: topic.to_owned(),
+            },
+        );
+    }
+
+    fn channel(&self, header: &MessageHeader) -> McapResult<&RegisteredChannel> {
+        self.channels
+            .get(&header.channel_id)
+            .ok_or(McapError::UnknownChannel(
+                header.sequence,
+                header.channel_id,
+            ))
     }
 
     fn push(
@@ -120,14 +135,7 @@ impl ChunkBuffers {
         data: &[u8],
         now: Instant,
     ) -> McapResult<impl Iterator<Item = PendingChunk> + '_> {
-        let group_index =
-            *self
-                .group_by_channel
-                .get(&header.channel_id)
-                .ok_or(McapError::UnknownChannel(
-                    header.sequence,
-                    header.channel_id,
-                ))?;
+        let group_index = self.channel(&header)?.group_index;
         let pending = self.groups[group_index]
             .chunk
             .get_or_insert_with(|| PendingChunk {
@@ -135,7 +143,7 @@ impl ChunkBuffers {
                 bytes: 0,
                 opened_at: now,
             });
-        pending.bytes += data.len() + MESSAGE_RECORD_OVERHEAD;
+        pending.bytes += data.len() + crate::MESSAGE_RECORD_OVERHEAD;
         pending.messages.push(PendingMessage {
             header,
             data: data.to_vec(),
@@ -169,7 +177,6 @@ impl ChunkBuffers {
 struct ActiveWriter<W: Write + Seek> {
     archive: Writer<W>,
     buffers: ChunkBuffers,
-    topics: BTreeMap<u16, String>,
 }
 
 enum WriterState<W: Write + Seek> {
@@ -201,14 +208,12 @@ impl<W: Write + Seek> GroupedWriter<W> {
         let writer = mcap::WriteOptions::new()
             .compression(options.compression)
             .library(&options.library)
-            // Group buffers, rather than upstream, decide chunk boundaries.
             .chunk_size(None)
             .disable_seeking(true)
             .create(output)?;
         Ok(Self {
             state: WriterState::Active(Box::new(ActiveWriter {
                 archive: writer,
-                topics: BTreeMap::new(),
                 buffers,
             })),
         })
@@ -278,8 +283,7 @@ impl<W: Write + Seek> GroupedWriter<W> {
             writer
                 .archive
                 .add_channel_with_id(channel_id, schema_id, topic, encoding, metadata)?;
-            writer.buffers.register_channel(channel_id, group);
-            writer.topics.insert(channel_id, topic.to_owned());
+            writer.buffers.register_channel(channel_id, topic, group);
             Ok(channel_id)
         })
     }
@@ -300,19 +304,17 @@ impl<W: Write + Seek> GroupedWriter<W> {
         &mut self,
         mut messages: Vec<(MessageHeader, T)>,
     ) -> McapResult<()> {
-        let topics = &self.active()?.topics;
+        let buffers = &self.active()?.buffers;
         for (header, _) in &messages {
-            if !topics.contains_key(&header.channel_id) {
-                return Err(McapError::UnknownChannel(
-                    header.sequence,
-                    header.channel_id,
-                ));
-            }
+            buffers.channel(header)?;
         }
+        let channels = &buffers.channels;
         messages.sort_by(|(left, _), (right, _)| {
-            left.log_time
-                .cmp(&right.log_time)
-                .then_with(|| topics[&left.channel_id].cmp(&topics[&right.channel_id]))
+            left.log_time.cmp(&right.log_time).then_with(|| {
+                channels[&left.channel_id]
+                    .topic
+                    .cmp(&channels[&right.channel_id].topic)
+            })
         });
         for (header, payload) in messages {
             self.write_message(header, payload.as_ref())?;
@@ -328,8 +330,6 @@ impl<W: Write + Seek> GroupedWriter<W> {
     }
 
     pub fn write_metadata(&mut self, metadata: &mcap::records::Metadata) -> McapResult<()> {
-        // Keep records after all messages submitted before them, and let pending
-        // messages share the definitions chunk rather than emitting a metadata-only flush.
         self.flush()?;
         self.write_to_archive(|writer| writer.archive.write_metadata(metadata))
     }
@@ -360,7 +360,6 @@ impl<W: Write + Seek> GroupedWriter<W> {
             return Err(McapError::AttemptedWriteAfterFailure);
         };
         let finish_result = writer.archive.finish();
-        // Upstream finish flushes the footer. Release the stream in both outcomes.
         let _ = writer.archive.into_inner();
         finish_result?;
         self.state = WriterState::Finished;

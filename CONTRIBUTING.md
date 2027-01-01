@@ -1,14 +1,13 @@
 # Contributing
 
-Install Rust 1.98+ and uv, then run `uv sync`. Python 3.12 is the minimum;
-the extension uses Maturin and PyO3 ABI3 wheels. After Rust changes, rebuild the
-local extension with `uv run maturin develop`.
+Install uv and a Rust toolchain that meets the [workspace minimum](Cargo.toml).
+Run `uv sync` to install the Python package and development tools. After Rust
+changes, rebuild the local extension with `uv run maturin develop`.
 
 ## Validate changes
 
 ```sh
-cargo install cargo-machete --version 0.10.1 --locked
-cargo install cargo-deny --version 0.22.3 --locked
+cargo install cargo-machete cargo-deny --locked
 cargo machete --with-metadata --skip-target-dir
 cargo deny --manifest-path crates/mcap-tools/Cargo.toml --config crates/mcap-tools/deny.toml --all-features --exclude-dev --locked check bans
 cargo fmt
@@ -28,14 +27,10 @@ streams, dynamic schema decoders and PyAV. Keep the package independent of its c
 
 ## Browser library
 
-Use Node 26 and the pnpm version pinned in `package.json`. Run `pnpm install`,
-then `pnpm format && pnpm check`. The TypeScript library ships source modules for
-bundlers; `pnpm pack` checks the package contents. Keep browser utilities free
+Use the Node version in [.nvmrc](.nvmrc) and pnpm version in [package.json](package.json).
+Run `pnpm install`, then `pnpm format && pnpm check`. Use `pnpm pack` to inspect
+the TypeScript modules shipped to bundlers. Keep browser utilities free
 of consumer-specific topics, schemas and UI dependencies.
-
-Browser checks run once on Linux. Changes limited to browser source or its
-configuration skip the native OS/Python matrix; native changes retain existing
-platform coverage.
 
 ## Update dependencies
 
@@ -48,33 +43,12 @@ the minimum versions allowed by the video extra.
 Keep unwinding enabled for the PyO3 boundary. Linker and sccache settings stay
 machine-local so portable wheel builds do not require a particular linker.
 
-## CI scope and caching
+## CI
 
-Documentation-only changes run local link checks. If `crates/framekit/README.md`
-changes without a native build, CI also runs its Rust example on Linux
-with `cargo test --locked -p framekit --doc`. For native changes, CI builds
-one ABI3 wheel on each of Linux, macOS, and Windows using Python 3.12. Each job
-installs its wheel into separate Python 3.12 and 3.15 environments for the full
-Python suite and smoke-tests the base install on both versions. Rust formatting,
-Clippy, dependency checks, and Python static checks run once on Linux. Rust
-tests run on each OS while uv prepares the Python 3.15 environment.
-Jog runs trusted Linux x64 checks and distribution builds. GitHub hosts
-fork checks, ARM builds, macOS, Windows and PyPI publishing. Pushes and pull
-requests use Intel macOS. Manual runs can use Apple Silicon.
-Dev and test builds omit debug symbols to reduce the build cache size.
-
-Push and pull-request validation builds the wheel with Cargo's dev profile
-to avoid release optimization and reuse Rust test dependencies where compiler
-flags match. Manual workflow runs always exercise the full matrix with
-release-profile wheels.
-Superseded pull-request runs are cancelled; main runs finish independently so a
-later documentation-only push cannot cancel outstanding code checks. Release
-workflows are unaffected.
-
-Rust dependency artifacts are cached by platform, build interpreter, toolchain,
-and compiler environment. Each native job shares a uv dependency cache across
-its two Python test environments. Only main-branch jobs save these caches.
-Each native job builds and tests its wheel even when both caches hit.
+The [validation workflow](.github/workflows/ci.yml) selects checks by changed
+path. Run it manually to exercise the full matrix with release builds.
+For a local base-install check, run `python scripts/smoke_wheel.py` in a fresh
+environment containing only the built wheel and its required dependencies.
 
 ## Write documentation
 
