@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use framekit::{
-    h264::access_units,
+    h264::{self, access_units},
     video_timing::{self, Nanoseconds},
 };
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
@@ -19,6 +19,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(compressed_layout, module)?)?;
     module.add_function(wrap_pyfunction!(raw_layout, module)?)?;
     module.add_function(wrap_pyfunction!(check_dimensions, module)?)?;
+    register_class::<PictureCodingSnapshot>(module)?;
     register_class::<NativePictureCodingScanner>(module)?;
     register_class::<NativeRemuxState>(module)?;
     module.add_function(wrap_pyfunction!(count_h264_pictures, module)?)?;
@@ -36,30 +37,53 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
+#[pyclass(frozen, module = "framekit")]
+struct PictureCodingSnapshot(h264::PictureCodingSnapshot);
+
+#[pymethods]
+impl PictureCodingSnapshot {
+    fn __reduce__(&self, python: Python<'_>) -> PyResult<(Py<PyAny>, ())> {
+        let scanner = Py::new(python, NativePictureCodingScanner::from_snapshot(self))?;
+        Ok((scanner.getattr(python, "snapshot")?, ()))
+    }
+}
+
 #[pyclass(module = "framekit")]
 #[derive(Default)]
-struct NativePictureCodingScanner(framekit::h264::PictureCodingScanner);
+struct NativePictureCodingScanner(h264::PictureCodingScanner);
 
 #[pymethods]
 impl NativePictureCodingScanner {
     #[new]
-    #[pyo3(signature=(picture_count=0,b_picture_count=0,reorder_depth=0,trailing_b_pictures=0,preceding_b_run=0))]
+    #[pyo3(signature=(picture_count=0,b_picture_count=0,reorder_depth=0,trailing_b_pictures=0,preceding_b_run=None))]
     fn new(
         picture_count: usize,
         b_picture_count: usize,
         reorder_depth: usize,
         trailing_b_pictures: usize,
-        preceding_b_run: usize,
+        preceding_b_run: Option<usize>,
     ) -> PyResult<Self> {
-        let scan = framekit::h264::PictureCodingScan {
+        let scan = h264::PictureCodingScan {
             picture_count,
             b_picture_count,
             reorder_depth,
             trailing_b_pictures,
         };
-        framekit::h264::PictureCodingScanner::resume(scan, preceding_b_run)
-            .map(Self)
-            .map_err(|error| PyValueError::new_err(error.to_string()))
+        match preceding_b_run {
+            Some(run) => h264::PictureCodingScanner::resume(scan, run),
+            None => h264::PictureCodingScanner::from_counts(scan),
+        }
+        .map(Self)
+        .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    fn snapshot(&self) -> PictureCodingSnapshot {
+        PictureCodingSnapshot(self.0.snapshot())
+    }
+
+    #[staticmethod]
+    fn from_snapshot(snapshot: &PictureCodingSnapshot) -> Self {
+        Self(h264::PictureCodingScanner::from_snapshot(snapshot.0))
     }
 
     fn __getnewargs__(&self) -> (usize, usize, usize, usize, usize) {

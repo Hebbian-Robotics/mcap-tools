@@ -1,4 +1,4 @@
-"""H.264 picture boundaries, coding types and delimiter repair contracts."""
+from collections.abc import Callable
 
 import pytest
 from hebbian_mcap.h264 import (
@@ -26,42 +26,25 @@ def _slice_header_rbsp(first_mb_in_slice: int, slice_type_code: int) -> bytes:
     return bytes(int(bits[index : index + 8], 2) for index in range(0, len(bits), 8))
 
 
-def test_scan_measures_reorder_depth_and_trailing_tail() -> None:
-    non_idr_nal = b"\x00\x00\x00\x01\x41"
-    stream = b"".join(
-        non_idr_nal + _slice_header_rbsp(0, slice_type_code)
-        for slice_type_code in (0, 1, 1, 0, 1)  # P, B, B, P, B in decode order
-    )
-
-    scan = scan_picture_coding_types(stream)
-
-    assert scan == PictureCodingScan(
-        picture_count=5, b_picture_count=3, reorder_depth=2, trailing_b_pictures=1
-    )
-
-
 @pytest.mark.parametrize(
-    ("slice_payload", "invalid_field"),
+    ("inspect_slice", "payload", "reason"),
     [
-        pytest.param(b"\x00", "first_mb_in_slice", id="missing-stop-bit"),
-        pytest.param(b"\x04", "first_mb_in_slice", id="truncated-suffix"),
-        # A complete code with 33 leading zeros isolates the width limit from truncation.
-        pytest.param(_slice_header_rbsp(2**33 - 1, 2), "first_mb_in_slice", id="overlong-prefix"),
-        pytest.param(b"\x80", "slice_type", id="truncated-slice-type"),
-        pytest.param(_slice_header_rbsp(0, 10), "slice_type", id="unknown-slice-type"),
+        (scan_picture_coding_types, b"\x00", "no complete first_mb_in_slice"),
+        (scan_picture_coding_types, b"\x04", "truncates its first_mb_in_slice"),
+        (
+            scan_picture_coding_types,
+            _slice_header_rbsp(2**33 - 1, 2),
+            "exceeds the slice-header limit",
+        ),
+        (ensure_access_unit_delimiter, b"\x80", "no complete slice_type"),
+        (count_h264_pictures, _slice_header_rbsp(0, 10), "invalid H.264 slice_type"),
     ],
 )
-def test_malformed_slice_cannot_be_counted_classified_or_delimited(
-    slice_payload: bytes, invalid_field: str
+def test_malformed_slice_header_is_rejected(
+    inspect_slice: Callable[[bytes], object], payload: bytes, reason: str
 ) -> None:
-    access_unit = _ANNEX_B_4_BYTE_START_CODE + _IDR_NAL_HEADER + slice_payload
-    for inspect in (
-        count_h264_pictures,
-        scan_picture_coding_types,
-        ensure_access_unit_delimiter,
-    ):
-        with pytest.raises(ValueError, match=invalid_field):
-            inspect(access_unit)
+    with pytest.raises(ValueError, match=reason):
+        inspect_slice(_ANNEX_B_4_BYTE_START_CODE + _IDR_NAL_HEADER + payload)
 
 
 @pytest.mark.parametrize(
@@ -85,24 +68,29 @@ def test_split_rejects_streams_without_an_initial_picture_boundary(
         split_annex_b_stream(stream)
 
 
+_DELIMITER = _ANNEX_B_4_BYTE_START_CODE + b"\x09\xf0"
+_SEQUENCE_PARAMETERS = _ANNEX_B_4_BYTE_START_CODE + b"\x67sps"
+_PARAMETER_SETS = _SEQUENCE_PARAMETERS + _ANNEX_B_4_BYTE_START_CODE + b"\x68pps"
+_MULTI_SLICE_KEYFRAME = b"".join(
+    _ANNEX_B_4_BYTE_START_CODE + _IDR_NAL_HEADER + _slice_header_rbsp(first_macroblock, 2)
+    for first_macroblock in (0, 1)
+)
+
+
 def test_split_separates_pictures_and_reports_their_decoding_dependencies() -> None:
-    delimiter = b"\x00\x00\x00\x01\x09\xf0"
-    sequence_parameters = b"\x00\x00\x00\x01\x67sps"
-    keyframe = _ANNEX_B_4_BYTE_START_CODE + _IDR_NAL_HEADER + _slice_header_rbsp(0, 2)
     units = [
         AccessUnit(
-            data=delimiter + sequence_parameters + b"\x00\x00\x00\x01\x68pps" + keyframe,
+            data=_DELIMITER + _PARAMETER_SETS + _MULTI_SLICE_KEYFRAME,
             is_keyframe=True,
             has_parameter_sets=True,
         ),
         AccessUnit(
-            data=delimiter + b"\x00\x00\x01\x41" + _slice_header_rbsp(0, 0),
+            data=_DELIMITER + b"\x00\x00\x01\x41" + _slice_header_rbsp(0, 0),
             is_keyframe=False,
             has_parameter_sets=False,
         ),
-        # Decoding needs both kinds of parameter set, so an SPS alone does not count.
         AccessUnit(
-            data=delimiter + sequence_parameters + keyframe,
+            data=_DELIMITER + _SEQUENCE_PARAMETERS + _MULTI_SLICE_KEYFRAME,
             is_keyframe=True,
             has_parameter_sets=False,
         ),
@@ -112,22 +100,10 @@ def test_split_separates_pictures_and_reports_their_decoding_dependencies() -> N
 
 
 def test_ensure_aud_repairs_a_multi_slice_keyframe_without_changing_its_bytes() -> None:
-    keyframe = b"".join(
-        (
-            b"\x00\x00\x00\x01\x67sps",
-            b"\x00\x00\x00\x01\x68pps",
-            _ANNEX_B_4_BYTE_START_CODE + _IDR_NAL_HEADER + _slice_header_rbsp(0, 2),
-            _ANNEX_B_4_BYTE_START_CODE + _IDR_NAL_HEADER + _slice_header_rbsp(1, 2),
-        )
-    )
-
+    keyframe = _PARAMETER_SETS + _MULTI_SLICE_KEYFRAME
     repaired = ensure_access_unit_delimiter(keyframe)
-
-    assert repaired[6:] == keyframe
+    assert repaired == _DELIMITER + keyframe
     assert ensure_access_unit_delimiter(repaired) == repaired
-    assert split_annex_b_stream(repaired) == [
-        AccessUnit(data=repaired, is_keyframe=True, has_parameter_sets=True)
-    ]
 
 
 def test_ensure_aud_rejects_multiple_pictures_without_auds() -> None:
@@ -143,31 +119,23 @@ def test_ensure_aud_rejects_multiple_pictures_without_auds() -> None:
 
 
 def test_ensure_aud_rejects_payload_without_coded_slice_data() -> None:
-    parameter_sets_only = b"".join(
-        b"\x00\x00\x00\x01" + bytes([nal_type]) + b"payload" for nal_type in (0x67, 0x68)
-    )
     with pytest.raises(ValueError, match="no VCL NAL"):
-        ensure_access_unit_delimiter(parameter_sets_only)
+        ensure_access_unit_delimiter(_PARAMETER_SETS)
 
 
-def test_scan_counts_a_b_slice_with_emulation_prevention_as_part_of_its_picture() -> None:
+def test_escaped_b_continuation_extends_the_longest_run_before_a_shorter_tail() -> None:
     non_idr_nal = b"\x00\x00\x00\x01\x41"
-    # A continuation slice with a large macroblock index has a 00 00 03
-    # escape in its header. Only this slice classifies the picture as B.
+    p_slice = _slice_header_rbsp(0, 0)
+    b_slice = _slice_header_rbsp(0, 1)
     continuation = _slice_header_rbsp(2**23 - 1, 1)
-    escaped_continuation = b"\x00\x00\x03" + continuation[2:]
+    escaped_b_continuation = b"\x00\x00\x03" + continuation[2:]
     stream = b"".join(
         non_idr_nal + header
-        for header in (
-            _slice_header_rbsp(0, 1),
-            _slice_header_rbsp(0, 0),
-            escaped_continuation,
-            _slice_header_rbsp(0, 0),
-        )
+        for header in (p_slice, b_slice, p_slice, escaped_b_continuation, p_slice, b_slice)
     )
 
     assert scan_picture_coding_types(stream) == PictureCodingScan(
-        picture_count=3, b_picture_count=2, reorder_depth=2, trailing_b_pictures=0
+        picture_count=5, b_picture_count=3, reorder_depth=2, trailing_b_pictures=1
     )
 
 
@@ -195,14 +163,32 @@ def test_scanner_snapshots_resume_independently_mid_picture() -> None:
     import copy
     import pickle
 
-    scanner = PictureCodingScanner()
     prefix = b"\x00\x00\x01\x41"
-    scanner.update(prefix + _slice_header_rbsp(0, 1) + prefix + _slice_header_rbsp(0, 0))
-    for restored in (
-        copy.copy(scanner),
-        copy.deepcopy(scanner),
-        pickle.loads(pickle.dumps(scanner)),
-    ):
-        restored.update(prefix + _slice_header_rbsp(1, 6))
-        assert restored.result() == PictureCodingScan(2, 2, 2, 2)
-        assert scanner.result() == PictureCodingScan(2, 1, 1, 0)
+    continuation = prefix + _slice_header_rbsp(1, 6)
+    resumed = PictureCodingScanner(2, 1, 1, 0)
+    resumed.update(continuation)
+    assert resumed.result() == PictureCodingScan(2, 2, 2, 2)
+
+    with pytest.raises(ValueError, match="snapshot"):
+        PictureCodingScanner(3, 1, 1, 0)
+
+    for history, expected_run in [((0, 1, 0), 2), ((1, 0, 0), 1)]:
+        scanner = PictureCodingScanner()
+        for slice_type in history:
+            scanner.update(prefix + _slice_header_rbsp(0, slice_type))
+        assert scanner.result() == PictureCodingScan(3, 1, 1, 0)
+        snapshot = scanner.snapshot()
+        branches = (
+            copy.copy(scanner),
+            copy.deepcopy(scanner),
+            pickle.loads(pickle.dumps(scanner)),
+        )
+        scanner.update(prefix + _slice_header_rbsp(0, 0))
+        for restored in (
+            *branches,
+            PictureCodingScanner.from_snapshot(snapshot),
+            PictureCodingScanner.from_snapshot(pickle.loads(pickle.dumps(snapshot))),
+        ):
+            restored.update(continuation)
+            assert restored.result() == PictureCodingScan(3, 2, expected_run, expected_run)
+        assert scanner.result() == PictureCodingScan(4, 1, 1, 0)

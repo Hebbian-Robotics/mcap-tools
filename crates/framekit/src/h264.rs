@@ -18,6 +18,10 @@ pub enum ScanError {
     OrphanSlice,
     #[error("inconsistent H.264 scan counters")]
     InvalidState,
+    #[error(
+        "H.264 counters cannot identify the preceding B-picture run, restore from a snapshot instead"
+    )]
+    AmbiguousState,
     #[error("H.264 picture count overflow")]
     CountOverflow,
 }
@@ -125,16 +129,58 @@ pub fn count_picture_starts(stream: &[u8]) -> Result<usize, ScanError> {
         .try_fold(0, |count, header| Ok(count + usize::from(header?.0)))
 }
 
+/// Complete state at a slice boundary, including the run before the current picture.
+#[derive(Clone, Copy, Debug)]
+pub struct PictureCodingSnapshot(PictureCodingScanner);
+
 impl PictureCodingScanner {
-    /// Restore the counters and the run before the current picture. A continuation
-    /// slice can still turn that picture into a B-picture.
+    #[must_use]
+    pub fn snapshot(&self) -> PictureCodingSnapshot {
+        PictureCodingSnapshot(*self)
+    }
+
+    #[must_use]
+    pub fn from_snapshot(snapshot: PictureCodingSnapshot) -> Self {
+        snapshot.0
+    }
+
+    /// Restore legacy counters only when they determine the next continuation's effect.
+    pub fn from_counts(scan: PictureCodingScan) -> Result<Self, ScanError> {
+        if let Some(preceding_run) = scan.trailing_b_pictures.checked_sub(1) {
+            return Self::resume(scan, preceding_run);
+        }
+
+        // Runs ending at non-B pictures can be permuted. The last run is unique
+        // only when every such picture follows a maximum-length run.
+        let scanner = Self::resume(scan, scan.reorder_depth)?;
+        let non_b_pictures = scan.picture_count - scan.b_picture_count;
+        if non_b_pictures.checked_mul(scan.reorder_depth) != Some(scan.b_picture_count) {
+            return Err(ScanError::AmbiguousState);
+        }
+        Ok(scanner)
+    }
+
+    /// Restore a serialized scanner with an explicit preceding run.
     pub fn resume(scan: PictureCodingScan, preceding_b_run: usize) -> Result<Self, ScanError> {
-        if scan.b_picture_count > scan.picture_count
-            || scan.reorder_depth > scan.b_picture_count
-            || scan.trailing_b_pictures > scan.reorder_depth
-            || preceding_b_run > scan.reorder_depth
-            || (scan.b_picture_count == 0) != (scan.reorder_depth == 0)
-            || (scan.trailing_b_pictures != 0 && scan.trailing_b_pictures - 1 != preceding_b_run)
+        let non_b_pictures = scan
+            .picture_count
+            .checked_sub(scan.b_picture_count)
+            .ok_or(ScanError::InvalidState)?;
+        let (last_run, earlier_runs) = match scan.trailing_b_pictures {
+            0 if scan.picture_count == 0 && preceding_b_run == 0 => (0, 0),
+            0 if non_b_pictures > 0 => (preceding_b_run, non_b_pictures - 1),
+            trailing if trailing.checked_sub(1) == Some(preceding_b_run) => {
+                (trailing, non_b_pictures)
+            }
+            _ => return Err(ScanError::InvalidState),
+        };
+        let earlier_b_pictures = scan
+            .b_picture_count
+            .checked_sub(last_run)
+            .ok_or(ScanError::InvalidState)?;
+        if last_run > scan.reorder_depth
+            || earlier_b_pictures > earlier_runs.saturating_mul(scan.reorder_depth)
+            || last_run.max(earlier_b_pictures) < scan.reorder_depth
         {
             return Err(ScanError::InvalidState);
         }
@@ -199,6 +245,20 @@ impl PictureCodingScanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_all_b_scan_must_end_with_the_entire_b_run() {
+        let scan = PictureCodingScan {
+            picture_count: 1,
+            b_picture_count: 1,
+            reorder_depth: 1,
+            trailing_b_pictures: 0,
+        };
+        assert!(matches!(
+            PictureCodingScanner::resume(scan, 0),
+            Err(ScanError::InvalidState)
+        ));
+    }
 
     #[test]
     fn rejected_update_does_not_commit_a_partial_picture() -> Result<(), ScanError> {

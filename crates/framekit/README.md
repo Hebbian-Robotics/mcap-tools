@@ -1,8 +1,8 @@
 # Framekit
 
-Framekit is a Rust library for timestamped H.264 camera streams. It depends
-on `memchr` and `thiserror` and accepts borrowed Annex B bytes and unsigned
-nanosecond timestamps. It can be built independently of the parent workspace.
+Framekit is a Rust library for timestamped H.264 camera streams. It accepts
+borrowed Annex B bytes and unsigned nanosecond timestamps. You can build it
+independently of the parent workspace.
 
 ```rust
 use framekit::video_timing::{FrameClock, Milliseconds, Mp4Ticks, Nanoseconds};
@@ -30,10 +30,10 @@ assert_eq!(last.elapsed, Milliseconds(80));
   decoding. Use `image::raw_layout` to validate pixel format, stride and size.
 - Use `h264::PictureCodingScanner` with whole NAL units in decode order.
   It reads the first two slice fields to count picture starts and B-picture
-  runs. It does not validate the full H.264 syntax or decode pixels.
+  runs. Use `result()` for statistics and `PictureCodingScanner::from_snapshot(scanner.snapshot())`
+  to resume mid-picture. The scanner does not validate the full H.264 syntax or decode pixels.
 - Start a new clock per stream. The last frame repeats the last positive
   interval. MP4 timing uses microsecond ticks relative to the first capture.
-
 
 Run `cargo test -p framekit` from the workspace or copy this directory
 and run `cargo test` there.
